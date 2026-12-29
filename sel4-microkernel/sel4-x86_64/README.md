@@ -38,29 +38,30 @@ Patches in `baremetal/patches/`, applied in order:
 
 | Patch | What | Upstream? |
 |---|---|---|
-| `0001-bootprof-*` | TSC checkpoints. A console for serial-less machines: COM1, plus the boot loader's framebuffer (EGA text on BIOS, UEFI GOP with a public-domain 8x8 font). Output is buffered until the root task's first print, which keeps console I/O out of the boot timestamps but **not out of time-to-ready**: a `BOOTPROF flush` line reports what the deferred output cost. | no (instrumentation) |
-| `0002-x86-boot-module-placement` | Load the root task in place when the boot module doesn't overlap its destination. Upstream ELF-loads into scratch just past the module, which falls off the end of RAM when a PVH loader puts the module at the top of RAM. Also fixes a `find_load_paddr` underflow (it could return non-RAM), replaces its `assert` with an error, and refuses to boot if the image lands anywhere but the expected address. | candidate |
-| `0003-x86-pvh-boot-and-acpi-xsdt` | PVH entry (`XEN_ELFNOTE_PHYS32_ENTRY` and an `hvm_start_info` parser). Every pointer and range is checked to lie below 4 GiB with no wrap-around, and memory is clipped to whole pages. Also ACPI XSDT support: it prefers the XSDT on ACPI 2.0+, as the spec says, since QEMU `microvm`, Firecracker and Cloud Hypervisor publish nothing else. Tables above 4 GiB are skipped with a warning, and with the IOMMU enabled the kernel refuses to boot rather than risk losing the DMAR silently. | candidate |
-| `0004-x86-pinnable-apic-timer-frequency` | `KernelPC99APICTimerFrequency`. The non-MCS `apic_init()` otherwise always measures the APIC timer against the PIT (50–100 ms). Pins below 1 MHz (TSC or APIC) are compile errors. On bare metal, a pinned APIC frequency is cross-checked against the CPUID 15H crystal clock, with a warning on mismatch. | candidate |
-| `0005-x86-mbi2-mem-lower-units` | Upstream bug: the multiboot2 path stores `mem_lower` in bytes, but `copy_boot_code_aps()` expects KiB, which disables the SMP AP boot-code bounds check. | candidate |
-| `0006-x86-acpi-madt-enabled-bit` | Upstream bug: a MADT CPU entry is accepted only if `flags == 1`. ACPI 6.3 added bit 1 (Online Capable), and Cloud Hypervisor sets `flags = 3`, so seL4 found 0 CPUs. Now tests the Enabled bit, and logs skipped entries. | candidate |
+| `0001-bootprof-*` | TSC checkpoints. A console for serial-less machines: COM1, plus the boot loader's framebuffer (EGA text on BIOS, UEFI GOP with a public-domain 8x8 font). Guards `bootprof_screen_map()` against >4 GiB GOP BARs while `%cr3` is still `boot_pml4` and emits serial before touching the framebuffer on early panics. Coalesces 32bpp GOP writes (cutting TCG flush from ~68 ms to ~7 ms). Output is buffered until the root task's first print; a `BOOTPROF flush` line reports what the deferred output cost. | no (instrumentation) |
+| `0002-x86-boot-module-placement` | Load the root task in place when the boot module doesn't overlap its destination. Upstream ELF-loads into scratch just past the module, which falls off the end of RAM when a PVH loader puts the module at the top of RAM. Also fixes a `find_load_paddr` underflow, handles scratch loads across UEFI memory holes, and verifies the destination region is usable RAM. | candidate |
+| `0003-x86-pvh-boot-and-acpi-xsdt` | PVH entry (`XEN_ELFNOTE_PHYS32_ENTRY` and an `hvm_start_info` parser). Every pointer and range is checked to lie below 4 GiB with no wrap-around, and memory is clipped to whole pages. Also ACPI XSDT support (preferred on ACPI 2.0+ per spec, required by QEMU `microvm`, Firecracker, and Cloud Hypervisor) and accepts padded `MULTIBOOT2_TAG_ACPI_2` tags (`>= 36` bytes). Tables above 4 GiB are skipped with a warning, and with the IOMMU enabled the kernel refuses to boot rather than risk losing the DMAR silently. | candidate |
+| `0004-x86-pinnable-apic-timer-frequency` | `KernelPC99APICTimerFrequency`. The non-MCS `apic_init()` otherwise always measures the APIC timer against the PIT (50–100 ms). Pins below 1 MHz (TSC or APIC) are compile errors. Uses the architectural crystal clock table when `CPUID.15H.ECX == 0` (incl. NUC9 `0x9E` 24 MHz and Xeon-SP `0x55` 25 MHz) for the bare-metal cross-check, and bounds PIT wait loops so missing PIT hardware cannot hang. | candidate |
+| `0005-x86-mbi2-mem-lower-units` | Upstream bug: the multiboot2 path stores `mem_lower` in bytes, but `copy_boot_code_aps()` expects KiB, which disables the SMP AP boot-code bounds check. Raises `MAX_NUM_FREEMEM_REG` to 64, sorts/coalesces/clips fragmented UEFI memory maps, and only derives `mem_lower` from usable RAM regions (handling reserved page 0). | candidate |
+| `0006-x86-acpi-madt-enabled-bit` | Upstream bug: a MADT CPU entry is accepted only if `flags == 1`. ACPI 6.3 added bit 1 (Online Capable), and Cloud Hypervisor sets `flags = 3`, so seL4 found 0 CPUs. Now tests the Enabled bit, logs skipped entries, and adds a runtime `x86KSx2apic` MSR fallback (plus `KernelMaxNumIOAPIC=16`) when firmware pre-enables x2APIC. | candidate |
+| `0007-x86-serial-bda-and-missing-uart` | Skips legacy BDA (`0x400`/`0x410`) reads on pure UEFI multiboot2 boots, bounds missing-UART LSR polling so serial-less hardware never hangs, and fixes `uart_drv_putchar()` writing to port `0x00` when `debug_port=0`. | candidate |
 
 This is a measurement build (debug + printing on, IOMMU off), not the verified
 configuration.
 
 ```bash
-pip3 install ply jinja2 pyyaml   # + git cmake ninja gcc xorriso mtools
+pip3 install ply jinja2 pyyaml   # + git cmake ninja gcc xorriso mtools (mformat/mcopy)
                                  #   grub-pc-bin grub-efi-amd64-bin ovmf qemu-system-x86
 scripts/test-baremetal.sh        # QEMU regression test (see header)
-scripts/build-baremetal.sh [--tsc-hz HZ] [--apic-hz HZ]
-#   -> build/baremetal/tsc-<HZ>-apic-<HZ>/{sel4-bootprof.iso, kernel64.elf, kernel32.elf, kernel-pvh.elf, rootserver.elf}
+scripts/build-baremetal.sh [--tsc-hz HZ] [--apic-hz HZ] [--x2apic]
+#   -> build/baremetal/tsc-<HZ>-apic-<HZ>[-x2apic]/{sel4-bootprof.iso, kernel64.elf, kernel32.elf, kernel-pvh.elf, rootserver.elf}
 scripts/test-cloud-hypervisor-nested.sh  # seL4 under Cloud Hypervisor, nested in QEMU TCG
 ```
 
 seL4 measures two clocks against the PIT at boot, about 100 ms each. Pin both:
 `--tsc-hz` and `--apic-hz`. The first boot prints `tsc_mhz` and `apic_khz`.
-On Skylake and later Intel CPUs the APIC timer runs at the crystal clock
-(24 MHz on client parts); under KVM and QEMU it runs at 1 GHz.
+On Skylake and later Intel client CPUs the APIC timer runs at 24 MHz (25 MHz on
+Xeon-SP Skylake-X/Cascade Lake/Ice Lake-SP); under KVM and QEMU it runs at 1 GHz.
 
 ### On real hardware
 
@@ -104,6 +105,27 @@ BOOTPROF user tsc_mhz=… user_us=…                # root task main()
 - The screen console wraps to the top instead of scrolling; scrolling would
   copy megabytes of uncached video memory per line. If the root task faults
   before its first print, buffered kernel output only appears on a kernel halt.
+
+### AWS EC2 `*.metal` and fast iteration loops
+
+- **AWS `*.metal` (x86_64):** EC2 x86 bare-metal instances boot **legacy BIOS
+  only** and often hand off with x2APIC enabled (`--x2apic` or patch `0006`'s
+  runtime MSR fallback) and multiple IOAPICs (`KernelMaxNumIOAPIC=16`).
+  `get-console-screenshot` is unsupported and `get-console-output` frequently
+  returns 0 bytes on legacy-BIOS `.metal`; use the interactive **EC2 Serial
+  Console** (`ttyS0`, `115200 8N1`). For fast iteration without baking AMIs per
+  change, boot Ubuntu on the instance, stage `kernel.elf`/`rootserver.elf` in
+  `/boot/`, and use one-shot `grub-reboot "seL4 x86_64 bootprof"` so a reboot
+  returns automatically to Ubuntu.
+- **Faster bare-metal iteration in general:**
+  1. **Sub-second loop (KVM + PVH):** Keep Linux on the target SSD and run
+     `kernel64.elf` under Cloud Hypervisor or `kvm_bench.py` over SSH.
+  2. **5–15 s bare-metal loop:** Pair `kexec -l -t multiboot2-x86` (or
+     PXE/`grub-reboot` for clean firmware state) with an auto-reset (`out8(0x06)`
+     to port `0xCF9`) at the end of test runs.
+  3. **Hot-reload on bare-metal seL4:** Run a tiny Linux Driver VM (VT-x +
+     VT-d `seL4_X86_IOSpace`) to own NIC/NVMe drivers and push new native Rust
+     ELF binaries over a shared-memory ring without rebooting firmware.
 
 ### Toward microVMs: PVH, microvm, and an instruction-count baseline
 

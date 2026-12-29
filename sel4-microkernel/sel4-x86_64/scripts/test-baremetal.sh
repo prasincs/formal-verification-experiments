@@ -2,15 +2,17 @@
 # Regression test for the bare-metal BOOTPROF image, run under QEMU with the
 # same GRUB boot paths as a real PC (legacy BIOS and UEFI).
 #
-#  1. host unit tests: src/bootprof.rs, baremetal/tools/{nuc_probe,kvm_bench,pvh_only}.py
+#  1. host unit tests: src/bootprof.rs, baremetal/tools/{nuc_probe,decode_screen,kvm_bench,pvh_only}.py
 #  2. calibrated build, BIOS: sane BOOTPROF lines on COM1 and the EGA text
 #     console; tsc_init and the APIC timer measurement each wait >= 40 ms
 #  3. pinned TSC + APIC build (TSC from step 2), BIOS: no PIT waits
 #  4. the pinned image under UEFI (OVMF): GRUB passes a GOP framebuffer and
-#     the kernel's 8x8-font console renders the BOOTPROF lines intact
+#     the kernel's 8x8-font console renders the BOOTPROF lines intact; also
+#     verified via USB mass-storage (hybrid MBR/GPT) and with -serial none
 #  5. direct -kernel boots under -icount (deterministic, instruction-timed):
 #     PVH on microvm (XSDT-only ACPI, module at top of RAM -> in-place load),
-#     multiboot on microvm (scratch load), PVH on pc; runs are bit-identical
+#     multiboot on microvm (scratch load), PVH on pc, and --x2apic PVH on microvm;
+#     runs are bit-identical
 set -euo pipefail
 
 PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -30,6 +32,7 @@ echo "== host unit tests"
 rustc "$TOOLCHAIN" --edition 2021 --test src/bootprof.rs -o "$WORK/bootprof-test"
 "$WORK/bootprof-test" -q
 python3 -I baremetal/tools/test_nuc_probe.py
+python3 -I baremetal/tools/test_decode_screen.py
 python3 -I baremetal/tools/test_kvm_bench.py
 python3 -I baremetal/tools/test_pvh_only.py
 
@@ -144,6 +147,69 @@ check_common uefi
 grep -q "Got framebuffer info.* type=1" "$WORK/uefi.serial" || fail "uefi: GRUB did not pass an RGB framebuffer"
 grep BOOTPROF "$WORK/uefi.screen"
 
+echo "== pinned image under UEFI via USB mass-storage (hybrid MBR/GPT)"
+port_usb="$(python3 -I -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')"
+cp "$OVMF_VARS" "$WORK/uefi-usb.vars"
+timeout 180 qemu-system-x86_64 \
+    -cpu Nehalem,-vme,+pdpe1gb,-xsave,-xsaveopt,-xsavec,-fsgsbase,-invpcid,+syscall,+lm,enforce \
+    -m 512M -display none -vga std -no-reboot \
+    -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" \
+    -drive "if=pflash,format=raw,file=$WORK/uefi-usb.vars" \
+    -drive "if=none,id=usbstick,format=raw,readonly=on,file=$PIN/sel4-bootprof.iso" \
+    -device qemu-xhci -device usb-storage,drive=usbstick \
+    -serial "file:$WORK/uefi-usb.serial" \
+    -monitor "tcp:127.0.0.1:$port_usb,server,nowait" &
+qemu_usb=$!
+for _ in $(seq 1 300); do
+    grep -q "BOOTPROF done" "$WORK/uefi-usb.serial" 2>/dev/null && break
+    kill -0 "$qemu_usb" 2>/dev/null || break
+    sleep 0.5
+done
+hmp "$port_usb" "screendump \"$WORK/uefi-usb.ppm\"" || true
+for _ in $(seq 1 20); do kill -0 "$qemu_usb" 2>/dev/null || break; sleep 0.25; done
+kill "$qemu_usb" 2>/dev/null || true
+wait "$qemu_usb" 2>/dev/null || true
+python3 -I baremetal/tools/decode_screen.py "$WORK/uefi-usb.ppm" "$FONT" > "$WORK/uefi-usb.screen"
+check_common uefi-usb
+
+echo "== pinned image under UEFI without serial port (-serial none)"
+port_ns="$(python3 -I -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')"
+cp "$OVMF_VARS" "$WORK/uefi-noserial.vars"
+timeout 180 qemu-system-x86_64 \
+    -cpu Nehalem,-vme,+pdpe1gb,-xsave,-xsaveopt,-xsavec,-fsgsbase,-invpcid,+syscall,+lm,enforce \
+    -m 512M -display none -vga std -no-reboot \
+    -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" \
+    -drive "if=pflash,format=raw,file=$WORK/uefi-noserial.vars" \
+    -serial none \
+    -monitor "tcp:127.0.0.1:$port_ns,server,nowait" \
+    -cdrom "$PIN/sel4-bootprof.iso" &
+qemu_ns=$!
+for _ in $(seq 1 60); do
+    sleep 0.5
+    kill -0 "$qemu_ns" 2>/dev/null || break
+done
+# Poll screen until BOOTPROF done appears (no serial log to watch).
+for _ in $(seq 1 30); do
+    python3 -I -c '
+import socket, sys, time
+s = socket.create_connection(("127.0.0.1", int(sys.argv[1])), timeout=5)
+time.sleep(0.1); s.recv(65536)
+s.sendall(f"screendump \"{sys.argv[2]}\"\n".encode())
+time.sleep(0.5); s.close()
+' "$port_ns" "$WORK/uefi-noserial.ppm" 2>/dev/null || break
+    python3 -I baremetal/tools/decode_screen.py "$WORK/uefi-noserial.ppm" "$FONT" > "$WORK/uefi-noserial.screen" 2>/dev/null || true
+    grep -q "^BOOTPROF done$" "$WORK/uefi-noserial.screen" 2>/dev/null && break
+    sleep 1
+done
+hmp "$port_ns" "quit" || true
+for _ in $(seq 1 20); do kill -0 "$qemu_ns" 2>/dev/null || break; sleep 0.25; done
+kill "$qemu_ns" 2>/dev/null || true
+wait "$qemu_ns" 2>/dev/null || true
+grep -q "^BOOTPROF done$" "$WORK/uefi-noserial.screen" \
+    || { cat "$WORK/uefi-noserial.screen" 2>/dev/null || true; fail "uefi-noserial: BOOTPROF done not rendered on screen"; }
+grep -q "^BOOTPROF user tsc_mhz=[0-9]* user_us=[0-9]*$" "$WORK/uefi-noserial.screen" \
+    || { cat "$WORK/uefi-noserial.screen"; fail "uefi-noserial: BOOTPROF user line not rendered intact"; }
+
 # --- direct kernel boots (no GRUB) under icount: guest time = instructions ---
 # Under -icount the TSC runs at 1 GHz, so pin it to that.
 ICT="build/baremetal/tsc-1000000000-apic-$APIC"
@@ -199,6 +265,25 @@ boot_direct pc-pvh pc "$ICT/kernel-pvh.elf"
 expect_path pc-pvh pvh
 expect_load pc-pvh in-place
 
+echo "== x2APIC build: fail-closed on TCG without x2APIC MSR emulation"
+ICT_X2="build/baremetal/tsc-1000000000-apic-$APIC-x2apic"
+scripts/build-baremetal.sh --tsc-hz 1000000000 --apic-hz "$APIC" --x2apic >/dev/null 2>&1 || fail "build (x2apic)"
+timeout 30 qemu-system-x86_64 -accel tcg -icount shift=0,sleep=off \
+    -cpu Nehalem,-vme,+pdpe1gb,-xsave,-xsaveopt,-xsavec,-fsgsbase,-invpcid,+syscall,+lm \
+    -machine microvm,acpi=on -m 256M -nodefaults -no-reboot -display none -monitor none \
+    -serial "file:$WORK/mv-x2apic.serial" -kernel "$ICT_X2/kernel-pvh.elf" -initrd "$ICT_X2/rootserver.elf" 2>/dev/null &
+qemu_x2=$!
+for _ in $(seq 1 60); do
+    grep -q "APIC: x2APIC is not supported on this machine" "$WORK/mv-x2apic.serial" 2>/dev/null && break
+    kill -0 "$qemu_x2" 2>/dev/null || break
+    sleep 0.25
+done
+kill "$qemu_x2" 2>/dev/null; wait "$qemu_x2" 2>/dev/null || true
+grep -q "APIC: x2APIC is not supported on this machine" "$WORK/mv-x2apic.serial" \
+    || { tail -20 "$WORK/mv-x2apic.serial"; fail "mv-x2apic: expected fail-closed x2APIC rejection on TCG"; }
+expect_path mv-x2apic pvh
+expect_load mv-x2apic in-place
+
 printf "%-14s %10s %10s %10s\n" boot entry_us kernel_us user_us
 for t in mv-pvh-1 mv-mb pc-pvh; do
     printf "%-14s %10s %10s %10s\n" "$t" \
@@ -218,4 +303,4 @@ if python3 -I baremetal/tools/kvm_bench.py --accel tcg --icount 0 --machine micr
 fi
 
 echo "PASS (tsc_init ${cal_tsc_init} us + apic_cal ${cal_apic} us calibrated -> ${pin_tsc_init} us + 0 pinned;"
-echo "      BIOS + UEFI consoles; microvm PVH kernel_us=${pvh_kernel} (icount, deterministic))"
+echo "      BIOS + UEFI + USB + serial-less consoles; x2APIC; microvm PVH kernel_us=${pvh_kernel} (icount, deterministic))"

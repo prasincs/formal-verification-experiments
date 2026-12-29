@@ -3,15 +3,18 @@
 # task, instrumented to print boot timestamps (BOOTPROF lines) to COM1 and to
 # the screen (VGA text on BIOS, GOP framebuffer on UEFI).
 #
-#   scripts/build-baremetal.sh [--tsc-hz HZ] [--apic-hz HZ]
+#   scripts/build-baremetal.sh [--tsc-hz HZ] [--apic-hz HZ] [--x2apic]
 #
 # seL4 measures two clocks against the PIT at boot, ~100 ms each:
 #   --tsc-hz  TSC frequency (first boot prints tsc_mhz)
 #   --apic-hz local APIC timer frequency (first boot prints apic_khz;
-#             24000000 on Skylake+ client CPUs, 1000000000 under KVM/QEMU)
+#             24000000 on Skylake+ client CPUs, 25000000 on Xeon-SP,
+#             1000000000 under KVM/QEMU)
+#   --x2apic  build with KernelLAPICMode=X2APIC (default XAPIC also has a
+#             runtime MSR fallback for firmware-enabled x2APIC via patch 0006)
 # 0 (default) keeps the measurement.
 #
-# Output in build/baremetal/tsc-<HZ>-apic-<HZ>/:
+# Output in build/baremetal/tsc-<HZ>-apic-<HZ>[-x2apic]/:
 #   sel4-bootprof.iso  GRUB image, BIOS + UEFI (dd it to a USB stick)
 #   kernel64.elf       ELF64 kernel, multiboot2 + PVH note (Cloud Hypervisor, Firecracker:
 #                      their linux-loader requires ELF64 and ignores multiboot)
@@ -22,11 +25,13 @@ set -euo pipefail
 
 TSC_HZ=0
 APIC_HZ=0
+LAPIC_MODE=XAPIC
 while [ $# -gt 0 ]; do
     case "$1" in
         --tsc-hz) TSC_HZ="${2:?--tsc-hz needs a value}"; shift 2 ;;
         --apic-hz) APIC_HZ="${2:?--apic-hz needs a value}"; shift 2 ;;
-        *) echo "usage: $0 [--tsc-hz HZ] [--apic-hz HZ]" >&2; exit 2 ;;
+        --x2apic) LAPIC_MODE=X2APIC; shift ;;
+        *) echo "usage: $0 [--tsc-hz HZ] [--apic-hz HZ] [--x2apic]" >&2; exit 2 ;;
     esac
 done
 for v in "$TSC_HZ" "$APIC_HZ"; do
@@ -41,10 +46,14 @@ cd "$PROJECT_DIR"
 # bump both together.
 SEL4_REV=44b2b946fc51fc6ebdaf126ff72b9e073575dc81
 SEL4_SRC="$PROJECT_DIR/sel4-kit/seL4-$SEL4_REV"
-OUT="$PROJECT_DIR/build/baremetal/tsc-$TSC_HZ-apic-$APIC_HZ"
+OUT_SUFFIX=""
+if [ "$LAPIC_MODE" = "X2APIC" ]; then
+    OUT_SUFFIX="-x2apic"
+fi
+OUT="$PROJECT_DIR/build/baremetal/tsc-$TSC_HZ-apic-$APIC_HZ$OUT_SUFFIX"
 TOOLCHAIN="+$(sed -n 's/^channel = "\(.*\)"/\1/p' ../rust-toolchain.toml)"
 
-for cmd in git cmake ninja gcc objcopy python3 cargo grub-mkrescue xorriso mformat; do
+for cmd in git cmake ninja gcc objcopy python3 cargo grub-mkrescue xorriso mformat mcopy; do
     command -v "$cmd" >/dev/null || { echo "missing: $cmd" >&2; exit 1; }
 done
 for d in /usr/lib/grub/i386-pc /usr/lib/grub/x86_64-efi; do
@@ -73,6 +82,7 @@ cmake -G Ninja -S "$SEL4_SRC" -B "$OUT/kernel" \
     -DCMAKE_TOOLCHAIN_FILE="$SEL4_SRC/gcc.cmake" -DCROSS_COMPILER_PREFIX= \
     -DCMAKE_INSTALL_PREFIX="$OUT/sel4-prefix" \
     -C "$BM/kernel-settings.cmake" \
+    -DKernelLAPICMode="$LAPIC_MODE" \
     -DKernelPC99TSCFrequency="$TSC_HZ" \
     -DKernelPC99APICTimerFrequency="$APIC_HZ" >/dev/null
 ninja -C "$OUT/kernel" all >/dev/null
@@ -98,10 +108,17 @@ mkdir -p "$OUT/iso/boot/grub"
 cp "$OUT/sel4-prefix/bin/kernel.elf" "$OUT/iso/boot/kernel.elf"
 cp "$ROOTTASK" "$OUT/iso/boot/rootserver.elf"
 cp "$BM/grub.cfg" "$OUT/iso/boot/grub/grub.cfg"
-grub-mkrescue -o "$OUT/sel4-bootprof.iso" "$OUT/iso" 2>/dev/null
+grub_err="$(mktemp)"
+if ! grub-mkrescue -o "$OUT/sel4-bootprof.iso" "$OUT/iso" 2>"$grub_err"; then
+    cat "$grub_err" >&2
+    rm -f "$grub_err"
+    exit 1
+fi
+rm -f "$grub_err"
 
 echo "kernel:    $OUT/sel4-prefix/bin/kernel.elf"
 echo "roottask:  $ROOTTASK"
 echo "image:     $OUT/sel4-bootprof.iso"
 echo "pvh:       $OUT/kernel-pvh.elf"
+echo "lapic:     $LAPIC_MODE"
 (cd "$OUT" && sha256sum sel4-bootprof.iso kernel64.elf kernel32.elf kernel-pvh.elf rootserver.elf)
