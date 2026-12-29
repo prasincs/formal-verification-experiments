@@ -1,0 +1,360 @@
+diff --git a/include/arch/x86/arch/kernel/cmdline.h b/include/arch/x86/arch/kernel/cmdline.h
+index 47fbb2a..1cc2140 100644
+--- a/include/arch/x86/arch/kernel/cmdline.h
++++ b/include/arch/x86/arch/kernel/cmdline.h
+@@ -16,5 +16,5 @@ typedef struct cmdline_opt {
+     bool_t   disable_iommu;
+ } cmdline_opt_t;
+ 
+-void cmdline_parse(const char *cmdline, cmdline_opt_t *cmdline_opt);
++void cmdline_parse(const char *cmdline, cmdline_opt_t *cmdline_opt, bool_t use_bda);
+ 
+diff --git a/include/arch/x86/arch/kernel/multiboot2.h b/include/arch/x86/arch/kernel/multiboot2.h
+index e732926..6ceb47f 100644
+--- a/include/arch/x86/arch/kernel/multiboot2.h
++++ b/include/arch/x86/arch/kernel/multiboot2.h
+@@ -43,12 +43,18 @@ typedef struct multiboot2_fb {
+ } PACKED multiboot2_fb_t;
+ 
+ enum multiboot2_tags {
+-    MULTIBOOT2_TAG_END     = 0,
+-    MULTIBOOT2_TAG_CMDLINE = 1,
+-    MULTIBOOT2_TAG_MODULE  = 3,
+-    MULTIBOOT2_TAG_MEMORY  = 6,
+-    MULTIBOOT2_TAG_FB      = 8,
+-    MULTIBOOT2_TAG_ACPI_1  = 14,
+-    MULTIBOOT2_TAG_ACPI_2  = 15,
++    MULTIBOOT2_TAG_END      = 0,
++    MULTIBOOT2_TAG_CMDLINE  = 1,
++    MULTIBOOT2_TAG_MODULE   = 3,
++    MULTIBOOT2_TAG_MEMORY   = 6,
++    MULTIBOOT2_TAG_FB       = 8,
++    MULTIBOOT2_TAG_EFI32    = 11,
++    MULTIBOOT2_TAG_EFI64    = 12,
++    MULTIBOOT2_TAG_ACPI_1   = 14,
++    MULTIBOOT2_TAG_ACPI_2   = 15,
++    MULTIBOOT2_TAG_EFI_MMAP = 17,
++    MULTIBOOT2_TAG_EFI_BS   = 18,
++    MULTIBOOT2_TAG_EFI32_IH = 19,
++    MULTIBOOT2_TAG_EFI64_IH = 20,
+ };
+ 
+diff --git a/include/plat/pc99/plat/machine/io.h b/include/plat/pc99/plat/machine/io.h
+index bc6e8cd..bbe9d73 100644
+--- a/include/plat/pc99/plat/machine/io.h
++++ b/include/plat/pc99/plat/machine/io.h
+@@ -24,6 +24,6 @@ uint16_t in16(uint16_t port);
+ uint32_t in32(uint16_t port);
+ 
+ #if defined(CONFIG_DEBUG_BUILD) || defined(CONFIG_PRINTING)
+-void serial_init(uint16_t port);
++bool_t serial_init(uint16_t port);
+ #endif
+ 
+diff --git a/src/arch/x86/kernel/boot_sys.c b/src/arch/x86/kernel/boot_sys.c
+index 5064070..f366414 100644
+--- a/src/arch/x86/kernel/boot_sys.c
++++ b/src/arch/x86/kernel/boot_sys.c
+@@ -681,7 +681,10 @@ static BOOT_CODE bool_t try_boot_sys_mbi1(
+     word_t i;
+     multiboot_module_t *modules = (multiboot_module_t *)(word_t)mbi->part1.mod_list;
+ 
+-    cmdline_parse((const char *)(word_t)mbi->part1.cmdline, &cmdline_opt);
++    const char *cmdline = ((mbi->part1.flags & MULTIBOOT_INFO_CMDLINE_FLAG) && mbi->part1.cmdline)
++                          ? (const char *)(word_t)mbi->part1.cmdline
++                          : "";
++    cmdline_parse(cmdline, &cmdline_opt, true);
+ 
+     if ((mbi->part1.flags & MULTIBOOT_INFO_MEM_FLAG) == 0) {
+         printf("Boot loader did not provide information about physical memory size\n");
+@@ -777,10 +780,48 @@ static BOOT_CODE bool_t try_boot_sys_mbi2(
+     multiboot2_header_t *mbi2
+ )
+ {
+-    int mod_count                  = 0;
+-    bool_t have_acpi2              = false;
+-    multiboot2_tag_t const *tag   = (multiboot2_tag_t *)(mbi2 + 1);
+-    multiboot2_tag_t const *tag_e = (multiboot2_tag_t *)((word_t)mbi2 + mbi2->total_size);
++    int mod_count                     = 0;
++    bool_t have_acpi2                 = false;
++    multiboot2_tag_t const *tag_start = (multiboot2_tag_t const *)(mbi2 + 1);
++    multiboot2_tag_t const *tag       = tag_start;
++    multiboot2_tag_t const *tag_e     = (multiboot2_tag_t const *)((word_t)mbi2 + mbi2->total_size);
++    const char *cmdline_str           = "";
++    bool_t is_uefi                    = false;
++
++    /* Pre-scan tags for CMDLINE and EFI tags before cmdline_parse(): GRUB
++     * emits CMDLINE (tag 1) before EFI64 (tag 12), and pure UEFI has no BDA
++     * at 0x400/0x410. Also ensures cmdline_parse() runs even if CMDLINE is omitted. */
++    for (multiboot2_tag_t const *t = tag_start; t < tag_e; ) {
++        if ((word_t)tag_e - (word_t)t < sizeof(*t) ||
++            t->size < sizeof(*t) ||
++            t->size > (word_t)tag_e - (word_t)t ||
++            t->type == MULTIBOOT2_TAG_END) {
++            break;
++        }
++        if (t->type == MULTIBOOT2_TAG_CMDLINE && t->size > sizeof(*t)) {
++            const char *s = (const char *)((word_t)t + sizeof(*t));
++            word_t max_len = t->size - sizeof(*t);
++            for (word_t i = 0; i < max_len; i++) {
++                if (s[i] == '\0') {
++                    cmdline_str = s;
++                    break;
++                }
++            }
++        } else if (t->type == MULTIBOOT2_TAG_EFI32 ||
++                   t->type == MULTIBOOT2_TAG_EFI64 ||
++                   t->type == MULTIBOOT2_TAG_EFI_MMAP ||
++                   t->type == MULTIBOOT2_TAG_EFI_BS ||
++                   t->type == MULTIBOOT2_TAG_EFI32_IH ||
++                   t->type == MULTIBOOT2_TAG_EFI64_IH) {
++            is_uefi = true;
++        }
++        word_t step = ROUND_UP(t->size, 3); /* 2^3 = 8-byte tag alignment */
++        if (step > (word_t)tag_e - (word_t)t) {
++            break;
++        }
++        t = (multiboot2_tag_t const *)((word_t)t + step);
++    }
++    cmdline_parse(cmdline_str, &cmdline_opt, !is_uefi);
+ 
+     /* initialize the memory. We track two kinds of memory regions. Physical memory
+      * that we will use for the kernel, and physical memory regions that we must
+@@ -794,13 +835,16 @@ static BOOT_CODE bool_t try_boot_sys_mbi2(
+     low_mem_map_t low_mem = { { 0 }, { 0 } };
+     bool_t saw_mmap = false;
+ 
+-    while (tag < tag_e && tag->type != MULTIBOOT2_TAG_END) {
++    while (tag < tag_e) {
++        if ((word_t)tag_e - (word_t)tag < sizeof(*tag) ||
++            tag->size < sizeof(*tag) ||
++            tag->size > (word_t)tag_e - (word_t)tag ||
++            tag->type == MULTIBOOT2_TAG_END) {
++            break;
++        }
+         word_t const behind_tag = (word_t)tag + sizeof(*tag);
+ 
+-        if (tag->type == MULTIBOOT2_TAG_CMDLINE) {
+-            char const *const cmdline = (char const * const)(behind_tag);
+-            cmdline_parse(cmdline, &cmdline_opt);
+-        } else if (tag->type == MULTIBOOT2_TAG_ACPI_1) {
++        if (tag->type == MULTIBOOT2_TAG_ACPI_1) {
+             if (!have_acpi2 && tag->size >= sizeof(*tag) &&
+                 tag->size - sizeof(*tag) >= (word_t)ACPI_V1_SIZE) {
+                 memset(&boot_state.acpi_rsdp, 0, sizeof(boot_state.acpi_rsdp));
+@@ -882,7 +926,11 @@ static BOOT_CODE bool_t try_boot_sys_mbi2(
+ #endif
+         }
+ 
+-        tag = (multiboot2_tag_t const *)((word_t)tag + ROUND_UP(tag->size, 3));
++        word_t step = ROUND_UP(tag->size, 3);
++        if (step > (word_t)tag_e - (word_t)tag) {
++            break;
++        }
++        tag = (multiboot2_tag_t const *)((word_t)tag + step);
+     }
+ 
+     if (saw_mmap) {
+@@ -917,7 +965,7 @@ static BOOT_CODE bool_t try_boot_sys_pvh(pvh_start_info_t const *si)
+         printf("PVH: cmdline not below 4 GiB\n");
+         return false;
+     }
+-    cmdline_parse(si->cmdline_paddr ? (const char *)(word_t)si->cmdline_paddr : "", &cmdline_opt);
++    cmdline_parse(si->cmdline_paddr ? (const char *)(word_t)si->cmdline_paddr : "", &cmdline_opt, false);
+     printf("PVH: start_info v%u, %u module(s), rsdp=%llx\n",
+            si->version, si->nr_modules, (unsigned long long)si->rsdp_paddr);
+ 
+diff --git a/src/arch/x86/kernel/cmdline.c b/src/arch/x86/kernel/cmdline.c
+index 3dc26c2..2c170e2 100644
+--- a/src/arch/x86/kernel/cmdline.c
++++ b/src/arch/x86/kernel/cmdline.c
+@@ -103,62 +103,80 @@ static void UNUSED parse_uint16_array(char *str, uint16_t *array, int array_size
+     }
+ }
+ 
+-void cmdline_parse(const char *cmdline, cmdline_opt_t *cmdline_opt)
++void cmdline_parse(const char *cmdline, cmdline_opt_t *cmdline_opt, bool_t use_bda)
+ {
+ #if defined(CONFIG_PRINTING) || defined(CONFIG_DEBUG_BUILD)
+-    /* use BIOS data area to read serial configuration. The BDA is not
+-     * fully standardized and parts are absolete. See http://wiki.osdev.org/Memory_Map_(x86)#BIOS_Data_Area_.28BDA.29
+-     * for an explanation
+-     */
+-    /*
+-     * gcc-12 gives array bounds warning (treated as errors by the
+-     * build system) for any address below 4096.  Turn that off for
+-     * accessing the BIOS area.
+-     */
++    uint16_t default_port = 0x3f8;
++    if (use_bda) {
++        /* use BIOS data area to read serial configuration on legacy BIOS only.
++         * Pure UEFI (without CSM) and PVH have no standardized BDA at 0x400/0x410.
++         * gcc-12 gives array bounds warning (treated as errors by the build
++         * system) for any address below 4096; turn that off for the BIOS area.
++         */
+ #pragma GCC diagnostic push
+ #pragma GCC diagnostic ignored "-Warray-bounds"
+-
+-    const unsigned short *bda_port = (unsigned short *)0x400;
+-    const unsigned short *bda_equi = (unsigned short *)0x410;
+-    int const bda_ports_count       = (*bda_equi >> 9) & 0x7;
++        const unsigned short *bda_port = (const unsigned short *)0x400;
++        const unsigned short *bda_equi = (const unsigned short *)0x410;
++        int const bda_ports_count = (*bda_equi >> 9) & 0x7;
++        if (bda_ports_count && *bda_port) {
++            default_port = *bda_port;
++        }
++#pragma GCC diagnostic pop
++    }
++#else
++    (void)use_bda;
+ #endif
+ 
+ #ifdef CONFIG_PRINTING
+     /* initialise to default or use BDA if available */
+-    cmdline_opt->console_port = bda_ports_count && *bda_port ? *bda_port : 0x3f8;
++    cmdline_opt->console_port = default_port;
+ 
+     if (parse_opt(cmdline, "console_port", cmdline_val, MAX_CMDLINE_VAL_LEN) != -1) {
+         parse_uint16_array(cmdline_val, &cmdline_opt->console_port, 1);
+     }
+ 
+-    /* initialise console ports to enable debug output */
+-    if (cmdline_opt->console_port) {
+-        serial_init(cmdline_opt->console_port);
++    /* initialise console port if present to enable debug output */
++    if (cmdline_opt->console_port && serial_init(cmdline_opt->console_port)) {
+         x86KSconsolePort = cmdline_opt->console_port;
++    } else {
++        x86KSconsolePort = 0;
+     }
++    x86KSdebugPort = x86KSconsolePort;
+ 
+     /* only start printing here after having parsed/set/initialised the console_port */
+     printf("\nBoot config: parsing cmdline '%s'\n", cmdline);
+ 
+-    if (cmdline_opt->console_port) {
+-        printf("Boot config: console_port = 0x%x\n", cmdline_opt->console_port);
++    if (x86KSconsolePort) {
++        printf("Boot config: console_port = 0x%x\n", x86KSconsolePort);
++    } else if (cmdline_opt->console_port) {
++        printf("Boot config: console_port = 0x%x (not present, disabled)\n", cmdline_opt->console_port);
+     }
+ #endif
+ 
+ #if defined(CONFIG_PRINTING) || defined(CONFIG_DEBUG_BUILD)
+     /* initialise to default or use BDA if available */
+-    cmdline_opt->debug_port = bda_ports_count && *bda_port ? *bda_port : 0x3f8;
++    cmdline_opt->debug_port = default_port;
+     if (parse_opt(cmdline, "debug_port", cmdline_val, MAX_CMDLINE_VAL_LEN) != -1) {
+         parse_uint16_array(cmdline_val, &cmdline_opt->debug_port, 1);
+     }
+ 
+-    /* initialise debug ports */
+-    if (cmdline_opt->debug_port) {
+-        serial_init(cmdline_opt->debug_port);
++    /* initialise debug port (reuse console_port probe when identical) */
++#ifdef CONFIG_PRINTING
++    if (cmdline_opt->debug_port == cmdline_opt->console_port) {
++        x86KSdebugPort = x86KSconsolePort;
++    } else
++#endif
++    if (cmdline_opt->debug_port && serial_init(cmdline_opt->debug_port)) {
+         x86KSdebugPort = cmdline_opt->debug_port;
+-        printf("Boot config: debug_port = 0x%x\n", cmdline_opt->debug_port);
++    } else {
++        x86KSdebugPort = 0;
++    }
++
++    if (x86KSdebugPort) {
++        printf("Boot config: debug_port = 0x%x\n", x86KSdebugPort);
++    } else if (cmdline_opt->debug_port) {
++        printf("Boot config: debug_port = 0x%x (not present, disabled)\n", cmdline_opt->debug_port);
+     }
+-#pragma GCC diagnostic pop
+ #endif
+ 
+     cmdline_opt->disable_iommu = parse_bool(cmdline, cmdline_str_disable_iommu);
+diff --git a/src/plat/pc99/machine/io.c b/src/plat/pc99/machine/io.c
+index 375c250..05397c8 100644
+--- a/src/plat/pc99/machine/io.c
++++ b/src/plat/pc99/machine/io.c
+@@ -14,20 +14,45 @@
+ #include <drivers/uart.h>
+ 
+ #if defined(CONFIG_DEBUG_BUILD) || defined(CONFIG_PRINTING)
+-void serial_init(uint16_t port)
++bool_t serial_init(uint16_t port)
+ {
+-    while (!(in8(port + 5) & 0x60)); /* wait until not busy */
++    if (port == 0 || port > 0xfff8) {
++        return false;
++    }
++    /* Unclaimed x86 PIO bus (e.g. QEMU -nodefaults / -serial none) reads 0xff. */
++    uint8_t lsr = in8(port + 5);
++    if (lsr == 0xff) {
++        return false;
++    }
++    /* Bounded wait for any in-flight bootloader byte to finish transmitting.
++     * Reject stuck-zero LSR ports (disabled eSPI SuperIO or port 0x80 where
++     * 0x85 reads 0x00 while 0x83 is an i8257 DMA page latch) BEFORE touching
++     * port + 1..4. */
++    for (unsigned int i = 0; i < 4096 && !(lsr & 0x60); i++) {
++        asm volatile("pause");
++        lsr = in8(port + 5);
++    }
++    if (lsr == 0xff || !(lsr & 0x20)) {
++        return false;
++    }
+ 
+     out8(port + 1, 0x00); /* disable generating interrupts */
+     out8(port + 3, 0x80); /* line control register: command: set divisor */
++    if (in8(port + 3) != 0x80) {
++        return false;
++    }
+     out8(port,     0x01); /* set low byte of divisor to 0x01 = 115200 baud */
+     out8(port + 1, 0x00); /* set high byte of divisor to 0x00 */
+     out8(port + 3, 0x03); /* line control register: set 8 bit, no parity, 1 stop bit */
++    if (in8(port + 3) != 0x03) {
++        return false;
++    }
+     out8(port + 4, 0x0b); /* modem control register: set DTR/RTS/OUT2 */
+ 
+-    in8(port);     /* clear receiver port */
+-    in8(port + 5); /* clear line status port */
+-    in8(port + 6); /* clear modem status port */
++    (void)in8(port);      /* clear receiver port */
++    lsr = in8(port + 5);  /* clear line status port */
++    (void)in8(port + 6);  /* clear modem status port */
++    return lsr != 0xff && (lsr & 0x20) != 0;
+ }
+ #endif /* defined(CONFIG_DEBUG_BUILD) || defined(CONFIG_PRINTING) */
+ 
+@@ -39,7 +64,16 @@ void serial_init(uint16_t port)
+ void uart_drv_putchar(
+     unsigned char c)
+ {
+-    while (x86KSdebugPort && (in8(x86KSdebugPort + 5) & 0x20) == 0);
++    if (!x86KSdebugPort) {
++        return;
++    }
++    for (unsigned int i = 0; (in8(x86KSdebugPort + 5) & 0x20) == 0; i++) {
++        if (i >= 65536) {
++            x86KSdebugPort = 0;
++            return;
++        }
++        asm volatile("pause");
++    }
+     out8(x86KSdebugPort, c);
+ }
+ 
+@@ -332,6 +366,9 @@ void kernel_putDebugChar(unsigned char c)
+ #ifdef CONFIG_DEBUG_BUILD
+ unsigned char kernel_getDebugChar(void)
+ {
++    if (!x86KSdebugPort) {
++        return 0;
++    }
+     while ((in8(x86KSdebugPort + 5) & 1) == 0);
+     return in8(x86KSdebugPort);
+ }

@@ -1,9 +1,9 @@
 diff --git a/include/arch/x86/arch/bootprof.h b/include/arch/x86/arch/bootprof.h
 new file mode 100644
-index 0000000..e4e9a86
+index 0000000..c44e4ab
 --- /dev/null
 +++ b/include/arch/x86/arch/bootprof.h
-@@ -0,0 +1,17 @@
+@@ -0,0 +1,19 @@
 +/*
 + * BOOTPROF: boot-time instrumentation for bare-metal measurement builds.
 + * Not part of the verified kernel configuration.
@@ -19,6 +19,8 @@ index 0000000..e4e9a86
 +extern uint32_t bootprof_tsc_mhz;
 +/* Record the boot loader's framebuffer for the BOOTPROF console. */
 +void bootprof_screen_init(const multiboot2_fb_t *fb);
++/* Notify BOOTPROF that the full 510 GiB kernel window is active in %cr3. */
++void bootprof_set_kernel_window_ready(void);
 +/* Stop buffering console output and write it out. Idempotent. */
 +void bootprof_flush(void);
 diff --git a/include/arch/x86/arch/bootprof_font8x8.h b/include/arch/x86/arch/bootprof_font8x8.h
@@ -215,7 +217,7 @@ index 93b3209..b2b6e51 100644
      /* populate the bootinfo frame */
      populate_bi_frame(0, ksNumCPUs, ipcbuf_vptr, extra_bi_size);
 diff --git a/src/arch/x86/kernel/boot_sys.c b/src/arch/x86/kernel/boot_sys.c
-index 55b7066..960c3c8 100644
+index 55b7066..cf8840a 100644
 --- a/src/arch/x86/kernel/boot_sys.c
 +++ b/src/arch/x86/kernel/boot_sys.c
 @@ -4,6 +4,7 @@
@@ -226,7 +228,17 @@ index 55b7066..960c3c8 100644
  #include <config.h>
  #include <util.h>
  #include <hardware.h>
-@@ -686,6 +687,9 @@ static BOOT_CODE bool_t try_boot_sys_mbi2(
+@@ -155,6 +156,9 @@ static BOOT_CODE bool_t try_boot_sys_node(cpu_id_t cpu_id)
+     /* Sync up the compilers view of the world here to force the PD to actually
+      * be set *right now* instead of delayed */
+     asm volatile("" ::: "memory");
++#ifdef CONFIG_PRINTING
++    bootprof_set_kernel_window_ready();
++#endif
+ 
+ #ifdef CONFIG_KERNEL_SKIM_WINDOW
+     if (!map_skim_window((vptr_t)ki_skim_start, (vptr_t)ki_skim_end)) {
+@@ -686,6 +690,9 @@ static BOOT_CODE bool_t try_boot_sys_mbi2(
              printf("Got framebuffer info in multiboot2. Current video mode is at physical address=%llx pitch=%u resolution=%ux%u@%u type=%u\n",
                     fb->addr, fb->pitch, fb->width, fb->height, fb->bpp, fb->type);
              boot_state.fb_info = *fb;
@@ -236,7 +248,7 @@ index 55b7066..960c3c8 100644
          }
  
          tag = (multiboot2_tag_t const *)((word_t)tag + ROUND_UP(tag->size, 3));
-@@ -701,10 +705,18 @@ static BOOT_CODE bool_t try_boot_sys_mbi2(
+@@ -701,10 +708,18 @@ static BOOT_CODE bool_t try_boot_sys_mbi2(
      return true;
  }
  
@@ -255,11 +267,13 @@ index 55b7066..960c3c8 100644
      bool_t result = false;
  
      if (multiboot_magic == MULTIBOOT_MAGIC) {
-@@ -726,6 +738,16 @@ BOOT_CODE VISIBLE void boot_sys(
+@@ -726,6 +741,18 @@ BOOT_CODE VISIBLE void boot_sys(
      ARCH_NODE_STATE(x86KScurInterrupt) = int_invalid;
      ARCH_NODE_STATE(x86KSPendingInterrupt) = int_invalid;
  
 +    uint64_t bootprof_exit = x86_rdtsc();
++    (void)bootprof_entry;
++    (void)bootprof_exit;
 +    /* Two lines so each fits an 80-column text console. */
 +    printf("BOOTPROF kernel tsc_mhz=%u tsc_init_us=%llu\n",
 +           bootprof_tsc_mhz,
@@ -273,18 +287,20 @@ index 55b7066..960c3c8 100644
      NODE_STATE(ksCurTime) = getCurrentTime();
      NODE_STATE(ksConsumed) = 0;
 diff --git a/src/plat/pc99/machine/io.c b/src/plat/pc99/machine/io.c
-index 83a53ba..6963761 100644
+index 83a53ba..375c250 100644
 --- a/src/plat/pc99/machine/io.c
 +++ b/src/plat/pc99/machine/io.c
-@@ -4,6 +4,7 @@
+@@ -4,7 +4,9 @@
   * SPDX-License-Identifier: GPL-2.0-only
   */
  
 +#include <arch/bootprof.h>
  #include <config.h>
++#include <util.h>
  #include <arch/kernel/boot_sys.h>
  #include <arch/model/statedata.h>
-@@ -41,12 +42,164 @@ void uart_drv_putchar(
+ #include <machine/io.h>
+@@ -41,10 +43,288 @@ void uart_drv_putchar(
      out8(x86KSdebugPort, c);
  }
  
@@ -305,8 +321,11 @@ index 83a53ba..6963761 100644
 +#define BOOTPROF_BUF_SIZE 16384
 +static char bootprof_buf[BOOTPROF_BUF_SIZE];
 +static word_t bootprof_buf_len;
++static word_t bootprof_buf_pos;
 +static bool_t bootprof_live;
 +static bool_t bootprof_overflowed;
++static bool_t bootprof_window_ready;
++static word_t bootprof_cleared_rows;
 +
 +static multiboot2_fb_t bootprof_fb;
 +static uint8_t *bootprof_fb_base;   /* kernel-window pointer; NULL = no screen */
@@ -316,13 +335,134 @@ index 83a53ba..6963761 100644
 +#define FB_TYPE_EGA_TEXT 2
 +#define EGA_ATTR 0x0700u
 +
++typedef uint64_t MAY_ALIAS bootprof_u64_t;
++typedef uint32_t MAY_ALIAS bootprof_u32_t;
++
++static inline void bootprof_fb_copy(volatile uint8_t *dst, const uint8_t *src, word_t n)
++{
++    word_t i = 0;
++    while (i < n && (((word_t)(dst + i)) & 7) != 0) {
++        dst[i] = src[i];
++        i++;
++    }
++    if ((((word_t)(src + i)) & 7) == 0) {
++        for (; i + 8 <= n; i += 8) {
++            *(volatile bootprof_u64_t *)(dst + i) = *(const bootprof_u64_t *)(src + i);
++        }
++    } else {
++        for (; i + 8 <= n; i += 8) {
++            uint64_t v;
++            memcpy(&v, src + i, sizeof(v));
++            *(volatile bootprof_u64_t *)(dst + i) = v;
++        }
++    }
++    for (; i < n; i++) {
++        dst[i] = src[i];
++    }
++}
++
++static inline void bootprof_fb_zero(volatile uint8_t *dst, word_t n)
++{
++    word_t i = 0;
++    while (i < n && (((word_t)(dst + i)) & 7) != 0) {
++        dst[i] = 0;
++        i++;
++    }
++    for (; i + 8 <= n; i += 8) {
++        *(volatile bootprof_u64_t *)(dst + i) = 0;
++    }
++    for (; i < n; i++) {
++        dst[i] = 0;
++    }
++}
++
++static void bootprof_cell(word_t pos, unsigned char c)
++{
++    multiboot2_fb_t const *fb = &bootprof_fb;
++    if (fb->type == FB_TYPE_EGA_TEXT) {
++        ((volatile uint16_t *)bootprof_fb_base)[pos] = EGA_ATTR | c;
++        return;
++    }
++    if (c < BOOTPROF_FONT_FIRST || c > BOOTPROF_FONT_LAST) {
++        c = '?';
++    }
++    uint8_t const *glyph = bootprof_font[c - BOOTPROF_FONT_FIRST];
++    word_t scale = bootprof_scale;
++    word_t bytespp = fb->bpp / 8;
++    word_t cell_bytes = 8 * scale * bytespp;
++    word_t x0_bytes = (pos % bootprof_cols) * cell_bytes;
++    word_t y0 = (pos / bootprof_cols) * 8 * scale;
++    uint64_t line_buf[(8 * 4 * 4) / 8];
++    uint8_t *line = (uint8_t *)line_buf;
++
++    for (word_t gy = 0; gy < 8; gy++) {
++        uint8_t bits = glyph[gy];
++        if (bytespp == 4) {
++            bootprof_u32_t *p = (bootprof_u32_t *)line;
++            for (word_t gx = 0; gx < 8; gx++) {
++                uint32_t v = ((bits >> gx) & 1) ? 0xffffffffu : 0u;
++                for (word_t sx = 0; sx < scale; sx++) {
++                    *p++ = v;
++                }
++            }
++        } else {
++            uint8_t *p = line;
++            for (word_t gx = 0; gx < 8; gx++) {
++                uint8_t v = ((bits >> gx) & 1) ? 0xffu : 0u;
++                for (word_t sx = 0; sx < 3 * scale; sx++) {
++                    *p++ = v;
++                }
++            }
++        }
++        for (word_t sy = 0; sy < scale; sy++) {
++            volatile uint8_t *dst = bootprof_fb_base + (y0 + gy * scale + sy) * fb->pitch + x0_bytes;
++            bootprof_fb_copy(dst, line, cell_bytes);
++        }
++    }
++}
++
++static void bootprof_clear_row(word_t row)
++{
++    multiboot2_fb_t const *fb = &bootprof_fb;
++    if (fb->type == FB_TYPE_EGA_TEXT) {
++        volatile uint16_t *dst = (volatile uint16_t *)bootprof_fb_base + row * bootprof_cols;
++        for (word_t i = 0; i < bootprof_cols; i++) {
++            dst[i] = EGA_ATTR | ' ';
++        }
++        return;
++    }
++    word_t bytespp = fb->bpp / 8;
++    word_t row_bytes = (word_t)fb->width * bytespp;
++    word_t y0 = row * 8 * bootprof_scale;
++    for (word_t y = 0; y < 8 * bootprof_scale; y++) {
++        bootprof_fb_zero(bootprof_fb_base + (y0 + y) * fb->pitch, row_bytes);
++    }
++}
++
++static void bootprof_clear_tail_rows(void)
+ {
+-    /* this will take care of CR/LF handling and call uart_drv_putchar() */
++    for (word_t r = bootprof_cleared_rows; r < bootprof_rows; r++) {
++        bootprof_clear_row(r);
++    }
++    bootprof_cleared_rows = bootprof_rows;
++    if (bootprof_fb.type == FB_TYPE_RGB) {
++        word_t y_done = bootprof_rows * 8 * bootprof_scale;
++        word_t row_bytes = (word_t)bootprof_fb.width * (bootprof_fb.bpp / 8);
++        for (word_t y = y_done; y < bootprof_fb.height; y++) {
++            bootprof_fb_zero(bootprof_fb_base + y * bootprof_fb.pitch, row_bytes);
++        }
++    }
++}
++
 +void bootprof_screen_init(const multiboot2_fb_t *fb)
 +{
 +    bootprof_fb = *fb;
 +}
 +
-+/* Map lazily (at first flush), when the full kernel window exists; the boot
-+ * page tables only cover the low 4 GiB and GOP framebuffers may sit higher. */
++/* Map lazily (at first flush). While still on boot_pml4 (!bootprof_window_ready),
++ * only the low 4 GiB is mapped; Above-4G GOP BARs wait until setCurrentVSpaceRoot()
++ * switches to x64KSKernelPML4 (510 GiB PADDR_TOP) so early panics never fault. */
 +static bool_t bootprof_screen_map(void)
 +{
 +    multiboot2_fb_t const *fb = &bootprof_fb;
@@ -342,45 +482,21 @@ index 83a53ba..6963761 100644
 +    } else {
 +        return false;
 +    }
-+    if (fb->pitch < fb->width * bytespp ||
-+        fb->addr + (uint64_t)fb->pitch * fb->height > PADDR_TOP) {
++    if (bootprof_cols == 0 || bootprof_rows == 0 ||
++        (uint64_t)fb->pitch < (uint64_t)fb->width * bytespp) {
++        return false;
++    }
++    uint64_t fb_bytes = (uint64_t)fb->pitch * fb->height;
++    uint64_t limit = bootprof_window_ready ? (uint64_t)PADDR_TOP : BIT(32);
++    if (fb->addr >= limit || fb_bytes > limit - fb->addr) {
 +        return false;
 +    }
 +    bootprof_fb_base = (uint8_t *)paddr_to_pptr(fb->addr);
++    bootprof_pos = 0;
++    bootprof_cleared_rows = 0;
++    bootprof_clear_row(0);
++    bootprof_cleared_rows = 1;
 +    return true;
-+}
-+
-+static void bootprof_cell(word_t pos, unsigned char c)
-+{
-+    multiboot2_fb_t const *fb = &bootprof_fb;
-+    if (fb->type == FB_TYPE_EGA_TEXT) {
-+        ((volatile uint16_t *)bootprof_fb_base)[pos] = EGA_ATTR | c;
-+        return;
-+    }
-+    if (c < BOOTPROF_FONT_FIRST || c > BOOTPROF_FONT_LAST) {
-+        c = '?';
-+    }
-+    uint8_t const *glyph = bootprof_font[c - BOOTPROF_FONT_FIRST];
-+    word_t bytespp = fb->bpp / 8;
-+    word_t x0 = (pos % bootprof_cols) * 8 * bootprof_scale;
-+    word_t y0 = (pos / bootprof_cols) * 8 * bootprof_scale;
-+    for (word_t y = 0; y < 8 * bootprof_scale; y++) {
-+        volatile uint8_t *row = bootprof_fb_base + (y0 + y) * fb->pitch + x0 * bytespp;
-+        uint8_t bits = glyph[y / bootprof_scale];
-+        for (word_t x = 0; x < 8 * bootprof_scale; x++) {
-+            uint8_t v = (bits >> (x / bootprof_scale)) & 1 ? 0xff : 0x00;
-+            for (word_t k = 0; k < bytespp; k++) {
-+                *row++ = v;
-+            }
-+        }
-+    }
-+}
-+
-+static void bootprof_clear_row(word_t row)
-+{
-+    for (word_t i = 0; i < bootprof_cols; i++) {
-+        bootprof_cell(row * bootprof_cols + i, ' ');
-+    }
 +}
 +
 +static void bootprof_screen_putchar(unsigned char c)
@@ -397,31 +513,50 @@ index 83a53ba..6963761 100644
 +        bootprof_pos = 0;
 +    }
 +    if (bootprof_pos % bootprof_cols == 0) {
-+        bootprof_clear_row(bootprof_pos / bootprof_cols);
++        word_t r = bootprof_pos / bootprof_cols;
++        bootprof_clear_row(r);
++        if (r + 1 > bootprof_cleared_rows) {
++            bootprof_cleared_rows = r + 1;
++        }
 +    }
 +}
 +
 +static void bootprof_emit(unsigned char c)
- {
-+    bootprof_screen_putchar(c);
-     /* this will take care of CR/LF handling and call uart_drv_putchar() */
++{
++    /* Emit serial before touching framebuffer MMIO so early/bad BARs never
++     * block serial diagnostics. */
      uart_console_putchar(c);
- }
- 
++    bootprof_screen_putchar(c);
++}
++
++void bootprof_set_kernel_window_ready(void)
++{
++    bootprof_window_ready = true;
++    if (bootprof_live && !bootprof_fb_base && bootprof_screen_map()) {
++        for (word_t i = 0; i < bootprof_buf_len; i++) {
++            word_t idx = (bootprof_buf_pos + i) % BOOTPROF_BUF_SIZE;
++            bootprof_screen_putchar((unsigned char)bootprof_buf[idx]);
++        }
++        bootprof_clear_tail_rows();
++    }
++}
++
 +void bootprof_flush(void)
 +{
 +    if (bootprof_live) {
 +        return;
 +    }
 +    bootprof_live = true;
++    word_t flushed_bytes = bootprof_buf_len;
 +    uint64_t t0 = x86_rdtsc();
-+    if (bootprof_screen_map()) {
-+        for (word_t r = 0; r < bootprof_rows; r++) {
-+            bootprof_clear_row(r);
-+        }
++    for (word_t i = 0; i < flushed_bytes; i++) {
++        uart_console_putchar((unsigned char)bootprof_buf[i]);
 +    }
-+    for (word_t i = 0; i < bootprof_buf_len; i++) {
-+        bootprof_emit(bootprof_buf[i]);
++    if (bootprof_screen_map()) {
++        for (word_t i = 0; i < flushed_bytes; i++) {
++            bootprof_screen_putchar((unsigned char)bootprof_buf[i]);
++        }
++        bootprof_clear_tail_rows();
 +    }
 +    /* Deferring output keeps it out of the boot timestamps but not out of
 +     * time-to-ready: report what the flush cost (serial PIO exits under a VMM,
@@ -429,7 +564,7 @@ index 83a53ba..6963761 100644
 +     * boot, so console I/O did land inside the measured window. */
 +    uint64_t t1 = x86_rdtsc();
 +    printf("BOOTPROF flush bytes=%lu early=%u flush_us=%llu done_us=%llu\n",
-+           (unsigned long)bootprof_buf_len, (unsigned)bootprof_overflowed,
++           (unsigned long)flushed_bytes, (unsigned)bootprof_overflowed,
 +           (unsigned long long)(bootprof_tsc_mhz ? (t1 - t0) / bootprof_tsc_mhz : 0),
 +           (unsigned long long)(bootprof_tsc_mhz ? t1 / bootprof_tsc_mhz : 0));
 +}
@@ -438,15 +573,21 @@ index 83a53ba..6963761 100644
 +{
 +    if (!bootprof_live) {
 +        if (bootprof_buf_len < BOOTPROF_BUF_SIZE) {
-+            bootprof_buf[bootprof_buf_len++] = c;
++            bootprof_buf[bootprof_buf_len++] = (char)c;
 +            return;
 +        }
 +        bootprof_overflowed = true;
 +        bootprof_flush();
 +    }
 +    bootprof_emit(c);
-+}
-+
- #endif /* CONFIG_PRINTING */
++    if (!bootprof_fb_base && !bootprof_window_ready) {
++        if (bootprof_buf_len < BOOTPROF_BUF_SIZE) {
++            bootprof_buf[bootprof_buf_len++] = (char)c;
++        } else {
++            bootprof_buf[bootprof_buf_pos] = (char)c;
++            bootprof_buf_pos = (bootprof_buf_pos + 1) % BOOTPROF_BUF_SIZE;
++        }
++    }
+ }
  
- #ifdef CONFIG_DEBUG_BUILD
+ #endif /* CONFIG_PRINTING */

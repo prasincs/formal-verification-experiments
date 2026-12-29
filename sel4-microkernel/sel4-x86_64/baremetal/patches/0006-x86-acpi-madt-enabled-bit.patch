@@ -1,8 +1,259 @@
+diff --git a/include/arch/x86/arch/kernel/xapic.h b/include/arch/x86/arch/kernel/xapic.h
+index 2be8889..75caa3d 100644
+--- a/include/arch/x86/arch/kernel/xapic.h
++++ b/include/arch/x86/arch/kernel/xapic.h
+@@ -7,9 +7,15 @@
+ #pragma once
+ 
+ #include <config.h>
++#include <arch/machine.h>
+ #include <plat_mode/machine/hardware.h>
+ 
+ #ifdef CONFIG_XAPIC
++extern bool_t x86KSx2apic;
++
++#define X2APIC_MSR_BASE 0x800u
++#define X2APIC_ICR_MSR  0x830u
++
+ typedef enum _apic_reg_t {
+     APIC_ID             = 0x020,
+     APIC_VERSION        = 0x030,
+@@ -42,26 +48,44 @@ typedef enum _apic_reg_t {
+ 
+ static inline uint32_t apic_read_reg(apic_reg_t reg)
+ {
++    if (unlikely(x86KSx2apic)) {
++        return x86_rdmsr_low(X2APIC_MSR_BASE + ((uint32_t)reg >> 4));
++    }
+     return *(volatile uint32_t *)(PPTR_APIC + reg);
+ }
+ 
+ static inline void apic_write_reg(apic_reg_t reg, uint32_t val)
+ {
++    if (unlikely(x86KSx2apic)) {
++        x86_wrmsr(X2APIC_MSR_BASE + ((uint32_t)reg >> 4), val);
++        return;
++    }
+     *(volatile uint32_t *)(PPTR_APIC + reg) = val;
+ }
+ 
+ static inline logical_id_t apic_get_logical_id(void)
+ {
++    if (unlikely(x86KSx2apic)) {
++        return apic_read_reg(APIC_LOGICAL_DEST);
++    }
+     return apic_read_reg(APIC_LOGICAL_DEST) >> XAPIC_LDR_SHIFT;
+ }
+ 
+ static inline word_t apic_get_cluster(logical_id_t logical_id)
+ {
++    if (unlikely(x86KSx2apic)) {
++        return logical_id >> 16;
++    }
+     return 0; /* always return 0 as 'init_xapic_ldr' uses flat cluster */
+ }
+ 
+ static inline void apic_write_icr(word_t high, word_t low)
+ {
++    if (unlikely(x86KSx2apic)) {
++        x86_mfence();
++        x86_wrmsr(X2APIC_ICR_MSR, ((uint64_t)high << 32) | (uint32_t)low);
++        return;
++    }
+     apic_write_reg(APIC_ICR2, high);
+     apic_write_reg(APIC_ICR1, low);
+ }
+diff --git a/src/arch/x86/kernel/x2apic.c b/src/arch/x86/kernel/x2apic.c
+index 3026cd0..f950099 100644
+--- a/src/arch/x86/kernel/x2apic.c
++++ b/src/arch/x86/kernel/x2apic.c
+@@ -33,7 +33,8 @@ BOOT_CODE bool_t apic_enable(void)
+ 
+     if (x86_cpuid_ecx(1, 0) & BIT(21)) {
+         apic_base_msr = apic_base_msr_set_x2apic(apic_base_msr, 1);
+-        x86_wrmsr(IA32_APIC_BASE_MSR, apic_base_msr.words[0]);
++        x86_wrmsr(IA32_APIC_BASE_MSR,
++                  ((uint64_t)x86_rdmsr_high(IA32_APIC_BASE_MSR) << 32) | apic_base_msr.words[0]);
+     } else {
+         printf("APIC: x2APIC is not supported on this machine\n");
+         return false;
+@@ -48,7 +49,7 @@ bool_t apic_is_interrupt_pending(void)
+ 
+     assert(int_irq_min % 32 == 0);
+     for (i = int_irq_min; i <= int_irq_max; i += 32) {
+-        if (apic_read_reg(APIC_IRR_BASE + ((i / 32) - 1)) != 0) {
++        if (apic_read_reg(APIC_IRR_BASE + (i / 32)) != 0) {
+             return true;
+         }
+     }
+@@ -71,7 +72,7 @@ BOOT_CODE void apic_send_init_ipi(cpu_id_t cpu_id)
+         ).words[0]
+     );
+     apic_write_icr(
+-        apic_icr2_new(
++        x2apic_icr2_new(
+             cpu_id      /* dest */
+         ).words[0],
+         x2apic_icr1_new(
+diff --git a/src/arch/x86/kernel/xapic.c b/src/arch/x86/kernel/xapic.c
+index dda8d76..0ffb9df 100644
+--- a/src/arch/x86/kernel/xapic.c
++++ b/src/arch/x86/kernel/xapic.c
+@@ -9,6 +9,8 @@
+ #include <arch/kernel/x2apic.h>
+ 
+ #ifdef CONFIG_XAPIC
++bool_t x86KSx2apic;
++
+ #ifdef CONFIG_USE_LOGICAL_IDS
+ /* using flat cluster mode we only support 8 cores */
+ compile_assert(number_of_cores_invalid_for_logical_ids, CONFIG_MAX_NUM_NODES <= 8)
+@@ -35,9 +37,20 @@ BOOT_CODE bool_t apic_enable(void)
+         return false;
+     }
+ 
+-    if (x2apic_is_enabled()) {
+-        printf("x2APIC enabled in BIOS but kernel does not support that\n");
+-        return false;
++    if (x86KSx2apic || x2apic_is_enabled()) {
++        if (!x2apic_is_enabled()) {
++            if (!(x86_cpuid_ecx(1, 0) & BIT(21))) {
++                printf("APIC: x2APIC is not supported on this machine\n");
++                return false;
++            }
++            apic_base_msr = apic_base_msr_set_x2apic(apic_base_msr, 1);
++            x86_wrmsr(IA32_APIC_BASE_MSR,
++                      ((uint64_t)x86_rdmsr_high(IA32_APIC_BASE_MSR) << 32) | apic_base_msr.words[0]);
++        } else if (!x86KSx2apic) {
++            printf("APIC: x2APIC pre-enabled by firmware; using x2APIC MSR mode\n");
++        }
++        x86KSx2apic = true;
++        return true;
+     }
+ 
+ #ifdef CONFIG_USE_LOGICAL_IDS
+@@ -63,6 +76,36 @@ bool_t apic_is_interrupt_pending(void)
+ 
+ BOOT_CODE void apic_send_init_ipi(cpu_id_t cpu_id)
+ {
++    if (unlikely(x86KSx2apic)) {
++        apic_write_icr(
++            x2apic_icr2_new(
++                cpu_id      /* dest */
++            ).words[0],
++            x2apic_icr1_new(
++                0,          /* dest_shorthand  */
++                1,          /* trigger_mode    */
++                1,          /* level           */
++                0,          /* dest_mode       */
++                5,          /* delivery_mode   */
++                0           /* vector          */
++            ).words[0]
++        );
++        apic_write_icr(
++            x2apic_icr2_new(
++                cpu_id      /* dest */
++            ).words[0],
++            x2apic_icr1_new(
++                0,          /* dest_shorthand  */
++                1,          /* trigger_mode    */
++                0,          /* level           */
++                0,          /* dest_mode       */
++                5,          /* delivery_mode   */
++                0           /* vector          */
++            ).words[0]
++        );
++        return;
++    }
++
+     apic_write_icr(
+         apic_icr2_new(
+             cpu_id      /* dest */
+@@ -101,6 +144,23 @@ BOOT_CODE void apic_send_startup_ipi(cpu_id_t cpu_id, paddr_t startup_addr)
+     assert(startup_addr < 0xa0000);
+     startup_addr >>= PAGE_BITS;
+ 
++    if (unlikely(x86KSx2apic)) {
++        apic_write_icr(
++            x2apic_icr2_new(
++                cpu_id       /* dest */
++            ).words[0],
++            x2apic_icr1_new(
++                0,           /* dest_shorthand  */
++                0,           /* trigger_mode    */
++                0,           /* level           */
++                0,           /* dest_mode       */
++                6,           /* delivery_mode   */
++                startup_addr /* vector          */
++            ).words[0]
++        );
++        return;
++    }
++
+     apic_write_icr(
+         apic_icr2_new(
+             cpu_id       /* dest */
+@@ -119,6 +179,23 @@ BOOT_CODE void apic_send_startup_ipi(cpu_id_t cpu_id, paddr_t startup_addr)
+ 
+ void apic_send_ipi_core(irq_t vector, cpu_id_t cpu_id)
+ {
++    if (unlikely(x86KSx2apic)) {
++        apic_write_icr(
++            x2apic_icr2_new(
++                cpu_id      /* dest */
++            ).words[0],
++            x2apic_icr1_new(
++                0,          /* dest_shorthand  */
++                0,          /* trigger_mode    */
++                0,          /* level           */
++                0,          /* dest_mode       */
++                0,          /* delivery_mode   */
++                vector      /* vector          */
++            ).words[0]
++        );
++        return;
++    }
++
+     apic_icr1_t icr1;
+     /* wait till we can send an IPI */
+     do {
+@@ -143,6 +220,23 @@ void apic_send_ipi_core(irq_t vector, cpu_id_t cpu_id)
+ 
+ void apic_send_ipi_cluster(irq_t vector, word_t mda)
+ {
++    if (unlikely(x86KSx2apic)) {
++        apic_write_icr(
++            x2apic_icr2_new(
++                mda         /* message destination address */
++            ).words[0],
++            x2apic_icr1_new(
++                0,          /* dest_shorthand  */
++                0,          /* trigger_mode    */
++                0,          /* level           */
++                1,          /* dest_mode       */
++                0,          /* delivery_mode   */
++                vector      /* vector          */
++            ).words[0]
++        );
++        return;
++    }
++
+     apic_icr1_t icr1;
+     /* wait till we can send an IPI */
+     do {
 diff --git a/src/plat/pc99/machine/acpi.c b/src/plat/pc99/machine/acpi.c
-index 0e0bb7e..e0fa4a9 100644
+index 0e0bb7e..77f7141 100644
 --- a/src/plat/pc99/machine/acpi.c
 +++ b/src/plat/pc99/machine/acpi.c
-@@ -110,6 +110,9 @@ enum acpi_table_madt_struct_type {
+@@ -12,6 +12,7 @@
+ #include <plat/machine.h>
+ #include <plat/machine/acpi.h>
+ #include <plat/machine/devices.h>
++#include <arch/kernel/x2apic.h>
+ 
+ enum acpi_type {
+     ACPI_RSDP,
+@@ -110,6 +111,9 @@ enum acpi_table_madt_struct_type {
      MADT_x2APIC = 9
  };
  
@@ -12,28 +263,165 @@ index 0e0bb7e..e0fa4a9 100644
  typedef struct acpi_madt_apic {
      acpi_madt_header_t header;
      uint8_t            cpu_id;
-@@ -416,7 +419,12 @@ BOOT_CODE uint32_t acpi_madt_scan(
+@@ -353,6 +357,16 @@ BOOT_CODE static bool_t acpi_madt_valid(acpi_madt_header_t *header, const char *
+     return true;
+ }
+ 
++BOOT_CODE static bool_t acpi_cpu_recorded(const cpu_id_t *cpu_list, uint32_t num_cpu, cpu_id_t cpu_id)
++{
++    for (uint32_t i = 0; i < num_cpu; i++) {
++        if (cpu_list[i] == cpu_id) {
++            return true;
++        }
++    }
++    return false;
++}
++
+ BOOT_CODE uint32_t acpi_madt_scan(
+     acpi_rsdp_t *acpi_rsdp,
+     cpu_id_t    *cpu_list,
+@@ -396,6 +410,9 @@ BOOT_CODE uint32_t acpi_madt_scan(
+             acpi_madt_header = (acpi_madt_header_t *)(acpi_madt_mapped + 1);
+ 
+             while ((char *)acpi_madt_header < (char *)acpi_madt_mapped + acpi_madt_mapped->header.length) {
++                if (acpi_madt_header->length < sizeof(acpi_madt_header_t)) {
++                    break;
++                }
+                 entry_size = MIN(acpi_madt_header->length, MADT_MAX_ENTRY_SIZE);
+                 memcpy(madt_entry, acpi_madt_header, entry_size);
+ 
+@@ -416,14 +433,27 @@ BOOT_CODE uint32_t acpi_madt_scan(
                      /* what Intel calls apic_id is what is called cpu_id in seL4! */
                      uint8_t  cpu_id = madt_apic->apic_id;
                      uint32_t flags  = madt_apic->flags;
 -                    if (flags == 1) {
+-                        printf("ACPI: MADT_APIC apic_id=0x%x\n", cpu_id);
+-                        if (num_cpu == CONFIG_MAX_NUM_NODES) {
+-                            printf("ACPI: Not recording this APIC, only support %d\n", CONFIG_MAX_NUM_NODES);
+-                        } else {
+-                            cpu_list[num_cpu] = cpu_id;
+-                            num_cpu++;
+-                        }
 +                    /* Bit 0 = Enabled. ACPI 6.3 added bit 1 = Online Capable, which
 +                     * VMMs (e.g. Cloud Hypervisor) and newer firmware set alongside
 +                     * Enabled, so an exact match on 1 rejects every CPU. */
 +                    if (!(flags & MADT_CPU_ENABLED)) {
 +                        printf("ACPI: MADT_APIC apic_id=0x%x flags=0x%x not enabled, skipped\n", cpu_id, flags);
++                        break;
++                    }
++                    if (cpu_id == 0xff) {
++                        printf("ACPI: MADT_APIC apic_id=0xff invalid in xAPIC subtable, skipped\n");
++                        break;
++                    }
++                    if (acpi_cpu_recorded(cpu_list, num_cpu, cpu_id)) {
++                        printf("ACPI: MADT_APIC apic_id=0x%x already recorded, skipped\n", cpu_id);
++                        break;
++                    }
++                    printf("ACPI: MADT_APIC apic_id=0x%x\n", cpu_id);
++                    if (num_cpu == CONFIG_MAX_NUM_NODES) {
++                        printf("ACPI: Not recording this APIC, only support %d\n", CONFIG_MAX_NUM_NODES);
 +                    } else {
-                         printf("ACPI: MADT_APIC apic_id=0x%x\n", cpu_id);
-                         if (num_cpu == CONFIG_MAX_NUM_NODES) {
-                             printf("ACPI: Not recording this APIC, only support %d\n", CONFIG_MAX_NUM_NODES);
-@@ -435,7 +443,9 @@ BOOT_CODE uint32_t acpi_madt_scan(
++                        cpu_list[num_cpu] = cpu_id;
++                        num_cpu++;
+                     }
+                     break;
+                 }
+@@ -435,14 +465,24 @@ BOOT_CODE uint32_t acpi_madt_scan(
  
                      uint32_t cpu_id = madt_x2apic->x2apic_id;
                      uint32_t flags  = madt_x2apic->flags;
 -                    if (flags == 1) {
+-                        printf("ACPI: MADT_x2APIC apic_id=0x%x\n", cpu_id);
+-                        if (num_cpu == CONFIG_MAX_NUM_NODES) {
+-                            printf("ACPI: Not recording this APIC, only support %d\n", CONFIG_MAX_NUM_NODES);
+-                        } else {
+-                            cpu_list[num_cpu] = cpu_id;
+-                            num_cpu++;
+-                        }
 +                    if (!(flags & MADT_CPU_ENABLED)) {
 +                        printf("ACPI: MADT_x2APIC apic_id=0x%x flags=0x%x not enabled, skipped\n", cpu_id, flags);
++                        break;
++                    }
++                    if (!config_set(CONFIG_X2APIC) && !x2apic_is_enabled() && cpu_id >= 255) {
++                        printf("ACPI: MADT_x2APIC apic_id=0x%x >= 255 requires X2APIC, skipped\n", cpu_id);
++                        break;
++                    }
++                    if (acpi_cpu_recorded(cpu_list, num_cpu, cpu_id)) {
++                        printf("ACPI: MADT_x2APIC apic_id=0x%x already recorded, skipped\n", cpu_id);
++                        break;
++                    }
++                    printf("ACPI: MADT_x2APIC apic_id=0x%x\n", cpu_id);
++                    if (num_cpu == CONFIG_MAX_NUM_NODES) {
++                        printf("ACPI: Not recording this APIC, only support %d\n", CONFIG_MAX_NUM_NODES);
 +                    } else {
-                         printf("ACPI: MADT_x2APIC apic_id=0x%x\n", cpu_id);
-                         if (num_cpu == CONFIG_MAX_NUM_NODES) {
-                             printf("ACPI: Not recording this APIC, only support %d\n", CONFIG_MAX_NUM_NODES);
++                        cpu_list[num_cpu] = cpu_id;
++                        num_cpu++;
+                     }
+                     break;
+                 }
+diff --git a/src/plat/pc99/machine/ioapic.c b/src/plat/pc99/machine/ioapic.c
+index cfe5232..8374460 100644
+--- a/src/plat/pc99/machine/ioapic.c
++++ b/src/plat/pc99/machine/ioapic.c
+@@ -88,17 +88,19 @@ static void single_ioapic_init(word_t ioapic, cpu_id_t delivery_cpu)
+      * the vector to 0, which we can assert against in
+      * mask_interrupt to ensure a vector is assigned
+      * before we unmask */
++    uint32_t dest = delivery_cpu < 255 ? (uint32_t)delivery_cpu : 0;
+     for (i = 0; i < nirqs; i++) {
++        uint32_t index = ioapic * IOAPIC_IRQ_LINES + i;
+         /* Send to desired cpu */
+         ioapic_write(ioapic, IOAPIC_REGSEL, IOREDTBL_HIGH(i));
+         ioapic_write(ioapic, IOAPIC_WINDOW, (ioapic_read(ioapic,
+-                                                         IOAPIC_WINDOW) & MASK(IOREDTBL_HIGH_RESERVED_BITS)) | (delivery_cpu << IOREDTBL_HIGH_RESERVED_BITS));
++                                                         IOAPIC_WINDOW) & MASK(IOREDTBL_HIGH_RESERVED_BITS)) | (dest << IOREDTBL_HIGH_RESERVED_BITS));
+         /* mask and set 0 vector */
+-        ioredtbl_state[i] = IOREDTBL_LOW_INTERRUPT_MASK;
++        ioredtbl_state[index] = IOREDTBL_LOW_INTERRUPT_MASK;
+         ioapic_write(ioapic, IOAPIC_REGSEL, IOREDTBL_LOW(i));
+         /* The upper 16 bits are reserved, so we make sure to preserve them */
+-        ioredtbl_state[i] |= ioapic_read(ioapic, IOAPIC_WINDOW) & ~MASK(16);
+-        ioapic_write(ioapic, IOAPIC_WINDOW, ioredtbl_state[i]);
++        ioredtbl_state[index] |= ioapic_read(ioapic, IOAPIC_WINDOW) & ~MASK(16);
++        ioapic_write(ioapic, IOAPIC_WINDOW, ioredtbl_state[index]);
+     }
+ }
+ 
+@@ -108,6 +110,10 @@ void ioapic_init(uint32_t num_nodes, cpu_id_t *cpu_list, uint32_t num_ioapic)
+     uint32_t ioapic;
+     num_ioapics = num_ioapic;
+     ioapic_target_cpu = cpu_list[0];
++    if (num_ioapic > 0 && ioapic_target_cpu >= 255) {
++        printf("IOAPIC: target APIC ID 0x%lx >= 255 not addressable in 8-bit physical mode\n",
++               (unsigned long)ioapic_target_cpu);
++    }
+ 
+     for (ioapic = 0; ioapic < num_ioapic; ioapic++) {
+         /* Init this ioapic */
+@@ -171,6 +177,11 @@ exception_t ioapic_decode_map_pin_to_vector(word_t ioapic, word_t pin, word_t le
+         current_syscall_error.rangeErrorMax = 1;
+         return EXCEPTION_SYSCALL_ERROR;
+     }
++    if (ioapic_target_cpu >= 255) {
++        userError("IOAPIC target CPU %ld >= 255 requires interrupt remapping", (long)ioapic_target_cpu);
++        current_syscall_error.type = seL4_IllegalOperation;
++        return EXCEPTION_SYSCALL_ERROR;
++    }
+     return EXCEPTION_NONE;
+ }
+ 
+@@ -179,12 +190,13 @@ void ioapic_map_pin_to_vector(word_t ioapic, word_t pin, word_t level,
+ {
+     uint32_t ioredtbl_high = 0;
+     uint32_t index = 0;
++    uint32_t dest = ioapic_target_cpu < 255 ? (uint32_t)ioapic_target_cpu : 0;
+ 
+     index = ioapic * IOAPIC_IRQ_LINES + pin;
+     ioapic_write(ioapic, IOAPIC_REGSEL, IOREDTBL_HIGH(pin));
+     ioredtbl_high = ioapic_read(ioapic, IOAPIC_WINDOW) & MASK(IOREDTBL_HIGH_RESERVED_BITS);
+     /* delivery mode: physical mode only, using APIC ID */
+-    ioredtbl_high |= (ioapic_target_cpu << IOREDTBL_HIGH_RESERVED_BITS);
++    ioredtbl_high |= (dest << IOREDTBL_HIGH_RESERVED_BITS);
+     ioapic_write(ioapic, IOAPIC_WINDOW, ioredtbl_high);
+     /* we do not need to add IRQ_INT_OFFSET to the vector here */
+     ioredtbl_state[index] = IOREDTBL_LOW_INTERRUPT_MASK |

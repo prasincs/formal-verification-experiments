@@ -7,6 +7,9 @@ set(KernelDebugBuild ON CACHE BOOL "")
 set(KernelPrinting ON CACHE BOOL "")
 set(KernelOptimisation "-O2" CACHE STRING "")
 set(KernelMaxNumNodes "1" CACHE STRING "")
+# Multi-IOAPIC servers (Xeon/EPYC .metal hosts often expose 2-8+ IOAPICs).
+# Fits 5-bit irq_ioapic.id (max 32) and 512-entry x64KSKernelPT.
+set(KernelMaxNumIOAPIC "16" CACHE STRING "")
 set(KernelRootCNodeSizeBits "16" CACHE STRING "")
 # Vendor DMAR tables are a common cause of early panics; not needed here.
 set(KernelIOMMU OFF CACHE BOOL "")

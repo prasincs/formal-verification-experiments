@@ -1,15 +1,345 @@
+diff --git a/include/arch/x86/arch/bootinfo.h b/include/arch/x86/arch/bootinfo.h
+index b039b43..212b76f 100644
+--- a/include/arch/x86/arch/bootinfo.h
++++ b/include/arch/x86/arch/bootinfo.h
+@@ -6,7 +6,7 @@
+ 
+ #pragma once
+ 
+-#define MAX_NUM_FREEMEM_REG 16
++#define MAX_NUM_FREEMEM_REG 64
+ 
+ /*
+  * The maximum number of reserved regions we have is:
 diff --git a/src/arch/x86/kernel/boot_sys.c b/src/arch/x86/kernel/boot_sys.c
-index 41864b6..fc22988 100644
+index 0232200..5064070 100644
 --- a/src/arch/x86/kernel/boot_sys.c
 +++ b/src/arch/x86/kernel/boot_sys.c
-@@ -706,7 +706,9 @@ static BOOT_CODE bool_t try_boot_sys_mbi2(
+@@ -219,30 +219,100 @@ static BOOT_CODE bool_t try_boot_sys_node(cpu_id_t cpu_id)
+     return true;
+ }
  
-             for (multiboot2_memory_t const *m = s; m < e; m++) {
-                 if (!m->addr) {
--                    boot_state.mem_lower = m->size;
-+                    /* mem_lower is in KiB (multiboot1's field, and what
-+                     * copy_boot_code_aps() expects); the mmap size is bytes. */
-+                    boot_state.mem_lower = MIN(m->size >> 10, 0xffffffffull);
+-static BOOT_CODE bool_t add_mem_p_regs(p_region_t reg)
++typedef struct low_mem_map {
++    uint64_t usable_kib[16];
++    uint64_t reserved_kib[16];
++} low_mem_map_t;
++
++static BOOT_CODE void low_mem_record(low_mem_map_t *lm, uint64_t addr, uint64_t size, bool_t usable)
+ {
+-    if (reg.start == reg.end) {
+-        // Return true here if asked to add an empty region.
+-        // Some of the callers round down the end address to
+-        return true;
++    if (size == 0 || addr >= HIGHMEM_PADDR || addr + size < addr) {
++        return;
+     }
+-    if (reg.end > PADDR_TOP && reg.start > PADDR_TOP) {
+-        /* Return true here as it's not an error for there to exist memory outside the kernel window,
+-         * we're just going to ignore it and leave it to be given out as device memory */
+-        return true;
++    uint64_t end = MIN(addr + size, (uint64_t)HIGHMEM_PADDR);
++    if (usable) {
++        /* Whole usable KiB only (round inward). */
++        uint64_t s = (addr + 1023ull) >> 10;
++        uint64_t e = end >> 10;
++        for (uint64_t k = s; k < e; k++) {
++            lm->usable_kib[k >> 6] |= BIT(k & 63);
++        }
++    } else {
++        /* Any partially non-usable KiB is excluded (round outward). */
++        uint64_t s = addr >> 10;
++        uint64_t e = (end + 1023ull) >> 10;
++        for (uint64_t k = s; k < e; k++) {
++            lm->reserved_kib[k >> 6] |= BIT(k & 63);
++        }
+     }
+-    if (boot_state.mem_p_regs.count == MAX_NUM_FREEMEM_REG) {
+-        printf("Dropping memory region 0x%lx-0x%lx, try increasing MAX_NUM_FREEMEM_REG\n", reg.start, reg.end);
+-        return false;
++}
++
++static BOOT_CODE uint32_t low_mem_compute_kib(const low_mem_map_t *lm)
++{
++    uint32_t k = BOOT_NODE_PADDR >> 10;
++    if (!((lm->usable_kib[k >> 6] & ~lm->reserved_kib[k >> 6]) & BIT(k & 63))) {
++        return 0;
++    }
++    while (k < (HIGHMEM_PADDR >> 10) &&
++           ((lm->usable_kib[k >> 6] & ~lm->reserved_kib[k >> 6]) & BIT(k & 63))) {
++        k++;
++    }
++    return k;
++}
++
++static BOOT_CODE bool_t add_mem_p_regs(p_region_t reg)
++{
++    if (reg.start >= reg.end || reg.start >= PADDR_TOP) {
++        /* Return true if empty or wholly outside the 510 GiB kernel window. */
++        return true;
+     }
+     if (reg.end > PADDR_TOP) {
+-        assert(reg.start <= PADDR_TOP);
+         /* Clamp a region to the top of the kernel window if it extends beyond */
+         reg.end = PADDR_TOP;
+     }
++    reg.start = ROUND_UP(reg.start, PAGE_BITS);
++    reg.end = ROUND_DOWN(reg.end, PAGE_BITS);
++    if (reg.start >= reg.end) {
++        return true;
++    }
++
+     printf("Adding physical memory region 0x%lx-0x%lx\n", reg.start, reg.end);
+-    boot_state.mem_p_regs.list[boot_state.mem_p_regs.count] = reg;
+-    boot_state.mem_p_regs.count++;
++
++    word_t count = boot_state.mem_p_regs.count;
++    word_t i = 0;
++    while (i < count && boot_state.mem_p_regs.list[i].end < reg.start) {
++        i++;
++    }
++    if (i < count && boot_state.mem_p_regs.list[i].start <= reg.end) {
++        paddr_t merged_start = MIN(boot_state.mem_p_regs.list[i].start, reg.start);
++        paddr_t merged_end = MAX(boot_state.mem_p_regs.list[i].end, reg.end);
++        word_t j = i + 1;
++        while (j < count && boot_state.mem_p_regs.list[j].start <= merged_end) {
++            merged_end = MAX(merged_end, boot_state.mem_p_regs.list[j].end);
++            j++;
++        }
++        boot_state.mem_p_regs.list[i].start = merged_start;
++        boot_state.mem_p_regs.list[i].end = merged_end;
++        word_t removed = j - (i + 1);
++        if (removed > 0) {
++            for (word_t k = i + 1; k + removed < count; k++) {
++                boot_state.mem_p_regs.list[k] = boot_state.mem_p_regs.list[k + removed];
++            }
++            boot_state.mem_p_regs.count = count - removed;
++        }
++        return true;
++    }
++
++    if (count == MAX_NUM_FREEMEM_REG) {
++        printf("Dropping memory region 0x%lx-0x%lx, try increasing MAX_NUM_FREEMEM_REG\n",
++               reg.start, reg.end);
++        return false;
++    }
++    for (word_t k = count; k > i; k--) {
++        boot_state.mem_p_regs.list[k] = boot_state.mem_p_regs.list[k - 1];
++    }
++    boot_state.mem_p_regs.list[i] = reg;
++    boot_state.mem_p_regs.count = count + 1;
+     return true;
+ }
+ 
+@@ -250,12 +320,18 @@ static BOOT_CODE bool_t add_mem_p_regs(p_region_t reg)
+  * the code relies that the GRUB provides correct information
+  * about the actual physical memory regions.
+  */
+-static BOOT_CODE bool_t parse_mem_map(uint32_t mmap_length, uint32_t mmap_addr)
++static BOOT_CODE bool_t parse_mem_map(uint32_t mmap_length, uint32_t mmap_addr, uint32_t *mem_lower_out)
+ {
+-    multiboot_mmap_t *mmap = (multiboot_mmap_t *)((word_t)mmap_addr);
++    word_t cur = (word_t)mmap_addr;
++    word_t end = (word_t)mmap_addr + mmap_length;
++    low_mem_map_t low_mem = { { 0 }, { 0 } };
+     printf("Parsing GRUB physical memory map\n");
+ 
+-    while ((word_t)mmap < (word_t)(mmap_addr + mmap_length)) {
++    while (cur + sizeof(multiboot_mmap_t) <= end) {
++        multiboot_mmap_t *mmap = (multiboot_mmap_t *)cur;
++        word_t step = mmap->size >= sizeof(multiboot_mmap_t) - sizeof(mmap->size)
++                      ? (word_t)mmap->size + sizeof(mmap->size)
++                      : sizeof(multiboot_mmap_t);
+         uint64_t mem_start = mmap->base_addr;
+         uint64_t mem_length = mmap->length;
+         uint32_t type = mmap->type;
+@@ -263,17 +339,26 @@ static BOOT_CODE bool_t parse_mem_map(uint32_t mmap_length, uint32_t mmap_addr)
+             printf("\tPhysical memory region not addressable\n");
+         } else {
+             printf("\tPhysical Memory Region from %lx size %lx type %d\n", (long)mem_start, (long)mem_length, type);
+-            if (type == MULTIBOOT_MMAP_USEABLE_TYPE && mem_start >= HIGHMEM_PADDR && mem_length >= BIT(PAGE_BITS)) {
+-
+-                if (!add_mem_p_regs((p_region_t) {
+-                ROUND_UP(mem_start, PAGE_BITS), ROUND_DOWN(mem_start + mem_length, PAGE_BITS),
+-                })) {
+-                    return false;
++            uint64_t mem_end = mem_start + mem_length;
++            if (mem_length != 0 && mem_end >= mem_start) {
++                low_mem_record(&low_mem, mem_start, mem_length, type == MULTIBOOT_MMAP_USEABLE_TYPE);
++                if (type == MULTIBOOT_MMAP_USEABLE_TYPE && mem_end > HIGHMEM_PADDR) {
++                    uint64_t start = MAX(mem_start, (uint64_t)HIGHMEM_PADDR);
++                    if (start < (uint64_t)PADDR_TOP &&
++                        !add_mem_p_regs((p_region_t) {
++                            (paddr_t)start, (paddr_t)MIN(mem_end, (uint64_t)PADDR_TOP)
++                        })) {
++                        return false;
++                    }
                  }
+             }
+         }
+-        mmap++;
++        if (step > end - cur) {
++            break;
++        }
++        cur += step;
+     }
++    *mem_lower_out = low_mem_compute_kib(&low_mem);
+     return true;
+ }
  
-                 printf("\tPhysical Memory Region from %llx size %llx type %u\n", m->addr, m->size, m->type);
+@@ -640,7 +725,7 @@ static BOOT_CODE bool_t try_boot_sys_mbi1(
+      * important or kernel devices. */
+     boot_state.mem_p_regs.count = 0;
+     if (mbi->part1.flags & MULTIBOOT_INFO_MMAP_FLAG) {
+-        if (!parse_mem_map(mbi->part2.mmap_length, mbi->part2.mmap_addr)) {
++        if (!parse_mem_map(mbi->part2.mmap_length, mbi->part2.mmap_addr, &boot_state.mem_lower)) {
+             return false;
+         }
+         uint32_t multiboot_mmap_length = mbi->part2.mmap_length;
+@@ -661,6 +746,7 @@ static BOOT_CODE bool_t try_boot_sys_mbi1(
+         if (!add_mem_p_regs(avail)) {
+             return false;
+         }
++        boot_state.mem_lower = mbi->part1.mem_lower;
+     }
+ 
+     /* copy VESA information from multiboot header */
+@@ -677,7 +763,6 @@ static BOOT_CODE bool_t try_boot_sys_mbi1(
+         boot_state.vbe_info.vbeInterfaceLen = mbi->part2.vbe_interface_len;
+     }
+ 
+-    boot_state.mem_lower = mbi->part1.mem_lower;
+     boot_state.boot_module_start = modules->start;
+ 
+     /* Initialize ACPI */
+@@ -705,6 +790,9 @@ static BOOT_CODE bool_t try_boot_sys_mbi2(
+     boot_state.mem_p_regs.count = 0;
+     boot_state.mb_mmap_info.mmap_length = 0;
+     boot_state.vbe_info.vbeMode = -1;
++    boot_state.mem_lower = 0;
++    low_mem_map_t low_mem = { { 0 }, { 0 } };
++    bool_t saw_mmap = false;
+ 
+     while (tag < tag_e && tag->type != MULTIBOOT2_TAG_END) {
+         word_t const behind_tag = (word_t)tag + sizeof(*tag);
+@@ -748,25 +836,40 @@ static BOOT_CODE bool_t try_boot_sys_mbi2(
+                 boot_state.mods_end_paddr = module->end;
+             }
+         } else if (tag->type == MULTIBOOT2_TAG_MEMORY) {
+-            multiboot2_memory_t const *s = (multiboot2_memory_t *)(behind_tag + 8);
+-            multiboot2_memory_t const *e = (multiboot2_memory_t *)((word_t)tag + tag->size);
+-
+-            for (multiboot2_memory_t const *m = s; m < e; m++) {
+-                if (!m->addr) {
+-                    boot_state.mem_lower = m->size;
+-                }
+-
+-                printf("\tPhysical Memory Region from %llx size %llx type %u\n", m->addr, m->size, m->type);
+-                if (m->addr != (uint64_t)(word_t)m->addr) {
+-                    printf("\t\tPhysical memory region not addressable\n");
+-                    continue;
+-                }
+-
+-                if (m->type == MULTIBOOT_MMAP_USEABLE_TYPE && m->addr >= HIGHMEM_PADDR) {
+-                    if (!add_mem_p_regs((p_region_t) {
+-                    m->addr, m->addr + m->size
+-                }))
+-                    return false;
++            if (tag->size >= sizeof(*tag) + 8) {
++                uint32_t entry_size = *(uint32_t const *)behind_tag;
++                if (entry_size >= sizeof(multiboot2_memory_t)) {
++                    saw_mmap = true;
++                    word_t cur = behind_tag + 8;
++                    word_t end_ptr = (word_t)tag + tag->size;
++
++                    for (; cur + sizeof(multiboot2_memory_t) <= end_ptr; cur += entry_size) {
++                        multiboot2_memory_t const *m = (multiboot2_memory_t const *)cur;
++                        printf("\tPhysical Memory Region from %llx size %llx type %u\n", m->addr, m->size, m->type);
++                        if (m->size == 0) {
++                            continue;
++                        }
++                        uint64_t end = m->addr + m->size;
++                        if (end < m->addr) {
++                            printf("\t\tPhysical memory region wraps\n");
++                            continue;
++                        }
++                        low_mem_record(&low_mem, m->addr, m->size, m->type == MULTIBOOT_MMAP_USEABLE_TYPE);
++                        if (m->addr != (uint64_t)(word_t)m->addr) {
++                            printf("\t\tPhysical memory region not addressable\n");
++                            continue;
++                        }
++                        /* Clip (not drop) usable RAM starting below 1 MiB. */
++                        if (m->type == MULTIBOOT_MMAP_USEABLE_TYPE && end > HIGHMEM_PADDR) {
++                            uint64_t start = MAX(m->addr, (uint64_t)HIGHMEM_PADDR);
++                            if (start < (uint64_t)PADDR_TOP &&
++                                !add_mem_p_regs((p_region_t) {
++                                    (paddr_t)start, (paddr_t)MIN(end, (uint64_t)PADDR_TOP)
++                                })) {
++                                return false;
++                            }
++                        }
++                    }
+                 }
+             }
+         } else if (tag->type == MULTIBOOT2_TAG_FB) {
+@@ -782,6 +885,11 @@ static BOOT_CODE bool_t try_boot_sys_mbi2(
+         tag = (multiboot2_tag_t const *)((word_t)tag + ROUND_UP(tag->size, 3));
+     }
+ 
++    if (saw_mmap) {
++        /* mem_lower is in KiB (usable low RAM covering BOOT_NODE_PADDR up to 1 MiB). */
++        boot_state.mem_lower = low_mem_compute_kib(&low_mem);
++    }
++
+     printf("Detected %d boot module(s):\n", mod_count);
+ 
+     if (mod_count < 1) {
+@@ -816,12 +924,14 @@ static BOOT_CODE bool_t try_boot_sys_pvh(pvh_start_info_t const *si)
+     boot_state.mem_p_regs.count = 0;
+     boot_state.mb_mmap_info.mmap_length = 0;
+     boot_state.vbe_info.vbeMode = -1;
++    boot_state.mem_lower = 0;
+ 
+     if (si->version < 1 || si->memmap_entries == 0 ||
+         !pvh_range_ok(si->memmap_paddr, (uint64_t)si->memmap_entries * sizeof(pvh_memmap_entry_t))) {
+         printf("PVH: missing or unaddressable memory map (start_info v%u)\n", si->version);
+         return false;
+     }
++    low_mem_map_t low_mem = { { 0 }, { 0 } };
+     pvh_memmap_entry_t const *mm = (pvh_memmap_entry_t const *)(word_t)si->memmap_paddr;
+     for (word_t i = 0; i < si->memmap_entries; i++) {
+         uint64_t start = mm[i].addr, end = mm[i].addr + mm[i].size;
+@@ -831,22 +941,22 @@ static BOOT_CODE bool_t try_boot_sys_pvh(pvh_start_info_t const *si)
+             printf("PVH: memory map entry %lu wraps\n", i);
+             return false;
+         }
+-        if (start == 0) {
+-            /* KiB, as multiboot1 mem_lower and copy_boot_code_aps() expect */
+-            boot_state.mem_lower = MIN(mm[i].size >> 10, 0xffffffffull);
+-        }
++        low_mem_record(&low_mem, start, mm[i].size, mm[i].type == PVH_MEMMAP_TYPE_RAM);
+         if (mm[i].type != PVH_MEMMAP_TYPE_RAM) {
+             continue;
+         }
+-        /* Clip (not drop) RAM that starts below 1 MiB; whole pages only. */
+-        start = ROUND_UP(MAX(start, (uint64_t)HIGHMEM_PADDR), PAGE_BITS);
+-        end = ROUND_DOWN(end, PAGE_BITS);
+-        if (start < end && !add_mem_p_regs((p_region_t) {
+-        start, end
+-    })) {
+-            return false;
++        /* Clip (not drop) RAM that starts below 1 MiB. */
++        if (end > HIGHMEM_PADDR) {
++            uint64_t high_start = MAX(start, (uint64_t)HIGHMEM_PADDR);
++            if (high_start < (uint64_t)PADDR_TOP &&
++                !add_mem_p_regs((p_region_t) {
++                    (paddr_t)high_start, (paddr_t)MIN(end, (uint64_t)PADDR_TOP)
++                })) {
++                return false;
++            }
+         }
+     }
++    boot_state.mem_lower = low_mem_compute_kib(&low_mem);
+ 
+     if (si->nr_modules < 1 ||
+         !pvh_range_ok(si->modlist_paddr, (uint64_t)si->nr_modules * sizeof(pvh_modlist_entry_t))) {
