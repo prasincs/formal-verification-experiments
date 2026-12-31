@@ -85,7 +85,13 @@ cmake -G Ninja -S "$SEL4_SRC" -B "$OUT/kernel" \
     -DKernelLAPICMode="$LAPIC_MODE" \
     -DKernelPC99TSCFrequency="$TSC_HZ" \
     -DKernelPC99APICTimerFrequency="$APIC_HZ" >/dev/null
-ninja -C "$OUT/kernel" all >/dev/null
+# Quiet on success; on failure show the compiler/linker errors instead of
+# exiting silently (callers such as test-baremetal.sh discard stdout).
+ninja -C "$OUT/kernel" all > "$OUT/kernel/ninja.log" 2>&1 || {
+    grep -E "error|FAILED|undefined|relocation" "$OUT/kernel/ninja.log" | head -20 >&2
+    echo "kernel build failed; full log: $OUT/kernel/ninja.log" >&2
+    exit 1
+}
 ninja -C "$OUT/kernel" install >/dev/null
 # QEMU's multiboot1 -kernel loader only accepts ELF32; GRUB takes either.
 cp "$OUT/sel4-prefix/bin/kernel.elf" "$OUT/kernel64.elf"
