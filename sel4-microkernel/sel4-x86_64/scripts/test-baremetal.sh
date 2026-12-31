@@ -35,6 +35,7 @@ python3 -I baremetal/tools/test_nuc_probe.py
 python3 -I baremetal/tools/test_decode_screen.py
 python3 -I baremetal/tools/test_kvm_bench.py
 python3 -I baremetal/tools/test_pvh_only.py
+python3 -I baremetal/tools/test_fix_elf32_vaddr.py
 
 # hmp PORT COMMAND: run one QEMU monitor command, then quit QEMU.
 hmp() {
@@ -228,7 +229,10 @@ boot_direct() {
         kill -0 "$qemu" 2>/dev/null || break
         sleep 0.5
     done
-    kill "$qemu" 2>/dev/null; wait "$qemu" 2>/dev/null || true
+    # QEMU may already have exited (e.g. a guest triple fault with -no-reboot);
+    # under set -e an unguarded kill would end the suite silently.
+    kill "$qemu" 2>/dev/null || true
+    wait "$qemu" 2>/dev/null || true
     grep -q "BOOTPROF done" "$WORK/$1.serial" || { tail -20 "$WORK/$1.serial"; fail "$1: no BOOTPROF done"; }
 }
 # expect_path TAG pvh|multiboot
@@ -261,6 +265,9 @@ pvh_kernel="$(sed -n 's/.* kernel_us=\([0-9]*\).*/\1/p' "$WORK/mv-pvh-1.serial")
 boot_direct mv-mb microvm,acpi=on "$ICT/kernel32.elf"
 expect_path mv-mb multiboot
 expect_load mv-mb scratch       # QEMU's multiboot loader puts the module right after the kernel
+boot_direct pc-mb pc "$ICT/kernel32.elf"
+expect_path pc-mb multiboot
+expect_load pc-mb scratch
 boot_direct pc-pvh pc "$ICT/kernel-pvh.elf"
 expect_path pc-pvh pvh
 expect_load pc-pvh in-place
@@ -285,7 +292,7 @@ expect_path mv-x2apic pvh
 expect_load mv-x2apic in-place
 
 printf "%-14s %10s %10s %10s\n" boot entry_us kernel_us user_us
-for t in mv-pvh-1 mv-mb pc-pvh; do
+for t in mv-pvh-1 mv-mb pc-mb pc-pvh; do
     printf "%-14s %10s %10s %10s\n" "$t" \
         "$(sed -n 's/.*entry_us=\([0-9]*\).*/\1/p' "$WORK/$t.serial")" \
         "$(sed -n 's/.* kernel_us=\([0-9]*\).*/\1/p' "$WORK/$t.serial")" \

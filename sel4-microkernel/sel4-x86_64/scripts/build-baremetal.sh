@@ -95,7 +95,11 @@ ninja -C "$OUT/kernel" all > "$OUT/kernel/ninja.log" 2>&1 || {
 ninja -C "$OUT/kernel" install >/dev/null
 # QEMU's multiboot1 -kernel loader only accepts ELF32; GRUB takes either.
 cp "$OUT/sel4-prefix/bin/kernel.elf" "$OUT/kernel64.elf"
-objcopy -O elf32-i386 "$OUT/sel4-prefix/bin/kernel.elf" "$OUT/kernel32.elf"
+objcopy -O elf32-i386 "$OUT/sel4-prefix/bin/kernel.elf" "$OUT/kernel32.elf.tmp"
+# objcopy (binutils 2.42) mis-sets the header-carrying segment's p_vaddr when
+# shrinking to ELF32 (0x100060 vs 0x100000), breaking multiboot loaders.
+python3 -I "$BM/tools/fix_elf32_vaddr.py" "$OUT/kernel32.elf.tmp" "$OUT/kernel32.elf" >/dev/null
+rm -f "$OUT/kernel32.elf.tmp"
 python3 -I "$BM/tools/pvh_only.py" "$OUT/kernel32.elf" "$OUT/kernel-pvh.elf" >/dev/null
 
 # --- root task ---

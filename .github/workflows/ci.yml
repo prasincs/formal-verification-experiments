@@ -329,3 +329,4 @@ jobs:
           python3 -I baremetal/tools/test_decode_screen.py
           python3 -I baremetal/tools/test_kvm_bench.py
           python3 -I baremetal/tools/test_pvh_only.py
+          python3 -I baremetal/tools/test_fix_elf32_vaddr.py
