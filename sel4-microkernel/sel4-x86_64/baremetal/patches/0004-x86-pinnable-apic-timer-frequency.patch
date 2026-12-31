@@ -1,0 +1,346 @@
+diff --git a/include/arch/x86/arch/bootprof.h b/include/arch/x86/arch/bootprof.h
+index c44e4ab..344bec0 100644
+--- a/include/arch/x86/arch/bootprof.h
++++ b/include/arch/x86/arch/bootprof.h
+@@ -11,6 +11,8 @@
+ 
+ extern uint64_t bootprof_tsc_init_cycles;
+ extern uint32_t bootprof_tsc_mhz;
++extern uint64_t bootprof_apic_cycles; /* 0 when the frequency is pinned */
++extern uint32_t bootprof_apic_khz;
+ /* Record the boot loader's framebuffer for the BOOTPROF console. */
+ void bootprof_screen_init(const multiboot2_fb_t *fb);
+ /* Notify BOOTPROF that the full 510 GiB kernel window is active in %cr3. */
+diff --git a/include/arch/x86/arch/machine/timer.h b/include/arch/x86/arch/machine/timer.h
+index 5771277..05c0071 100644
+--- a/include/arch/x86/arch/machine/timer.h
++++ b/include/arch/x86/arch/machine/timer.h
+@@ -79,5 +79,6 @@ static inline void resetTimer(void)
+ #endif /* CONFIG_KERNEL_MCS */
+ 
+ 
++BOOT_CODE uint32_t x86_crystal_hz(void);
+ BOOT_CODE uint32_t tsc_init(void);
+ 
+diff --git a/include/plat/pc99/plat/machine/pit.h b/include/plat/pc99/plat/machine/pit.h
+index 4f0cda8..8ffa8d3 100644
+--- a/include/plat/pc99/plat/machine/pit.h
++++ b/include/plat/pc99/plat/machine/pit.h
+@@ -6,9 +6,11 @@
+ 
+ #pragma once
+ 
++#include <types.h>
++
+ /* ms after which a wraparound occurs (max. 54) */
+ #define PIT_WRAPAROUND_MS 50
+ 
+ void pit_init(void);
+-void pit_wait_wraparound(void);
++bool_t pit_wait_wraparound(void);
+ 
+diff --git a/src/arch/x86/kernel/apic.c b/src/arch/x86/kernel/apic.c
+index 290ec57..03f9b2d 100644
+--- a/src/arch/x86/kernel/apic.c
++++ b/src/arch/x86/kernel/apic.c
+@@ -4,9 +4,11 @@
+  * SPDX-License-Identifier: GPL-2.0-only
+  */
+ 
++#include <arch/bootprof.h>
+ #include <config.h>
+ #include <machine/io.h>
+ #include <arch/machine.h>
++#include <arch/machine/timer.h>
+ #include <arch/kernel/apic.h>
+ #include <linker.h>
+ #include <plat/machine/devices.h>
+@@ -16,22 +18,77 @@
+ #define APIC_TIMER_MODE_ONE_SHOT 0
+ #define APIC_TIMER_MODE_TSC_DEADLINE  2
+ 
++#if !(CONFIG_PC99_APIC_TIMER_FREQUENCY > 0)
+ static BOOT_CODE uint32_t apic_measure_freq(void)
+ {
+     pit_init();
+     /* wait for 1st PIT wraparound */
+-    pit_wait_wraparound();
++    if (!pit_wait_wraparound()) {
++        return 0;
++    }
+ 
+     /* start APIC timer countdown */
+     apic_write_reg(APIC_TIMER_DIVIDE, 0xb); /* divisor = 1 */
+     apic_write_reg(APIC_TIMER_COUNT, 0xffffffff);
+ 
+     /* wait for 2nd PIT wraparound */
+-    pit_wait_wraparound();
++    if (!pit_wait_wraparound()) {
++        return 0;
++    }
+ 
+     /* calculate APIC/bus cycles per ms = frequency in kHz */
+     return (0xffffffff - apic_read_reg(APIC_TIMER_CURRENT)) / PIT_WRAPAROUND_MS;
+ }
++#endif
++
++uint64_t bootprof_apic_cycles;
++uint32_t bootprof_apic_khz;
++
++/* APIC timer kHz: pinned by config, else measured against the PIT. */
++#if CONFIG_PC99_APIC_TIMER_FREQUENCY > 0 && CONFIG_PC99_APIC_TIMER_FREQUENCY < 1000000
++#error "KernelPC99APICTimerFrequency is in Hz and must be >= 1 MHz (0 = measure)"
++#endif
++#if CONFIG_PC99_TSC_FREQUENCY > 0 && CONFIG_PC99_TSC_FREQUENCY < 1000000
++#error "KernelPC99TSCFrequency is in Hz and must be >= 1 MHz (0 = measure)"
++#endif
++
++#define CPUID_HYPERVISOR_BIT 31u
++
++static BOOT_CODE uint32_t apic_timer_khz(void)
++{
++#if CONFIG_PC99_APIC_TIMER_FREQUENCY > 0
++    bootprof_apic_khz = (uint32_t)((uint64_t)CONFIG_PC99_APIC_TIMER_FREQUENCY / 1000ull);
++    /* A wrong pin silently skews the timer tick (and MCS budgets). On bare
++     * metal, Skylake+ report the APIC timer's crystal clock in CPUID 0x15
++     * (or the Intel Family 6 architectural crystal table when ECX == 0):
++     * cross-check it. Hypervisors emulate their own rate (KVM: 1 GHz by
++     * default, configurable since Linux 6.11; TDX: 25 MHz), so skip there. */
++    if (!(x86_cpuid_ecx(0x1, 0x0) & BIT(CPUID_HYPERVISOR_BIT))) {
++        uint32_t crystal_khz = x86_crystal_hz() / 1000u;
++        if (crystal_khz != 0) {
++            uint32_t diff = crystal_khz > bootprof_apic_khz ? crystal_khz - bootprof_apic_khz
++                                                            : bootprof_apic_khz - crystal_khz;
++            if (diff > crystal_khz / 100) {
++                printf("APIC: pinned timer %u kHz differs from CPUID 0x15 crystal %u kHz by >1%%\n",
++                       bootprof_apic_khz, crystal_khz);
++            }
++        }
++    }
++#else
++    uint64_t t = x86_rdtsc();
++    bootprof_apic_khz = apic_measure_freq();
++    bootprof_apic_cycles = x86_rdtsc() - t;
++    if (bootprof_apic_khz == 0 &&
++        !(x86_cpuid_ecx(0x1, 0x0) & BIT(CPUID_HYPERVISOR_BIT))) {
++        bootprof_apic_khz = x86_crystal_hz() / 1000u;
++    }
++    if (bootprof_apic_khz == 0) {
++        printf("APIC: PIT not ticking and no CPUID 0x15 crystal frequency; "
++               "pass KernelPC99APICTimerFrequency (--apic-hz)\n");
++    }
++#endif
++    return bootprof_apic_khz;
++}
+ 
+ BOOT_CODE paddr_t apic_get_base_paddr(void)
+ {
+@@ -58,7 +115,10 @@ BOOT_CODE bool_t apic_init(bool_t mask_legacy_irqs)
+     /* can we use tsc deadline mode? */
+     uint32_t cpuid = x86_cpuid_ecx(0x1, 0x0);
+     if (!(cpuid & BIT(CPUID_TSC_DEADLINE_BIT))) {
+-        apic_khz = apic_measure_freq();
++        apic_khz = apic_timer_khz();
++        if (apic_khz == 0) {
++            return false;
++        }
+         x86KSapicRatio = div64((uint64_t)x86KStscMhz * 1000llu, apic_khz);
+         printf("Apic Khz %lu, TSC Mhz %lu, ratio %lu\n", (long) apic_khz, (long) x86KStscMhz, (long) x86KSapicRatio);
+     } else {
+@@ -66,7 +126,10 @@ BOOT_CODE bool_t apic_init(bool_t mask_legacy_irqs)
+         x86KSapicRatio = 0;
+     }
+ #else
+-    apic_khz = apic_measure_freq();
++    apic_khz = apic_timer_khz();
++    if (apic_khz == 0) {
++        return false;
++    }
+ #endif
+     apic_version.words[0] = apic_read_reg(APIC_VERSION);
+ 
+diff --git a/src/arch/x86/kernel/boot_sys.c b/src/arch/x86/kernel/boot_sys.c
+index 09218ab..0232200 100644
+--- a/src/arch/x86/kernel/boot_sys.c
++++ b/src/arch/x86/kernel/boot_sys.c
+@@ -924,6 +924,8 @@ BOOT_CODE VISIBLE void boot_sys(
+     printf("BOOTPROF kernel tsc_mhz=%u tsc_init_us=%llu\n",
+            bootprof_tsc_mhz,
+            (unsigned long long)bootprof_us(bootprof_tsc_init_cycles));
++    printf("BOOTPROF kernel apic_khz=%u apic_cal_us=%llu\n",
++           bootprof_apic_khz, (unsigned long long)bootprof_us(bootprof_apic_cycles));
+     printf("BOOTPROF kernel entry_us=%llu exit_us=%llu kernel_us=%llu\n",
+            (unsigned long long)bootprof_us(bootprof_entry),
+            (unsigned long long)bootprof_us(bootprof_exit),
+diff --git a/src/plat/pc99/config.cmake b/src/plat/pc99/config.cmake
+index 6a382b2..579294f 100644
+--- a/src/plat/pc99/config.cmake
++++ b/src/plat/pc99/config.cmake
+@@ -45,3 +45,14 @@ config_string(
+     DEPENDS "KernelPlatPC99"
+     UNQUOTE UNDEF_DISABLED
+ )
++
++config_string(
++    KernelPC99APICTimerFrequency PC99_APIC_TIMER_FREQUENCY
++    "Provide a static definition of the local APIC timer frequency (in Hz, divisor 1). \
++    If this isn't set then the boot code measures it against the PIT, which takes 50-100ms. \
++    On Skylake and later Intel CPUs this is the core crystal clock (CPUID 0x15 ECX, \
++    24 MHz on client parts); under KVM and QEMU it is 1 GHz."
++    DEFAULT 0
++    DEPENDS "KernelPlatPC99"
++    UNQUOTE UNDEF_DISABLED
++)
+diff --git a/src/plat/pc99/machine/hardware.c b/src/plat/pc99/machine/hardware.c
+index 3c3de24..0e66549 100644
+--- a/src/plat/pc99/machine/hardware.c
++++ b/src/plat/pc99/machine/hardware.c
+@@ -7,6 +7,7 @@
+ #include <config.h>
+ #include <machine/io.h>
+ #include <arch/kernel/apic.h>
++#include <arch/machine/timer.h>
+ #include <arch/model/statedata.h>
+ #include <linker.h>
+ #include <plat/machine/pic.h>
+@@ -32,6 +33,49 @@ BOOT_CODE bool_t platAddDevices(void)
+ 
+ /* ============================== timer ============================== */
+ 
++BOOT_CODE uint32_t x86_crystal_hz(void)
++{
++    if (x86_cpuid_eax(0x0, 0x0) < 0x15) {
++        return 0;
++    }
++    uint32_t ecx = x86_cpuid_ecx(0x15, 0x0);
++    if (ecx != 0) {
++        return ecx;
++    }
++    /* Intel SDM Vol. 3B 19.7.3: processors whose CPUID.15H.ECX == 0 have
++     * known architectural core crystal clock frequencies by Family 6 model. */
++    if (x86_cpuid_ebx(0x0, 0x0) != 0x756e6547u || /* "Genu" */
++        x86_cpuid_edx(0x0, 0x0) != 0x49656e69u || /* "ineI" */
++        x86_cpuid_ecx(0x0, 0x0) != 0x6c65746eu) { /* "ntel" */
++        return 0;
++    }
++    uint32_t eax1 = x86_cpuid_eax(0x1, 0x0);
++    uint32_t family = (eax1 >> 8) & 0xfu;
++    if (family == 0xfu) {
++        family += (eax1 >> 20) & 0xffu;
++    }
++    if (family != 0x6u) {
++        return 0;
++    }
++    uint32_t model = ((eax1 >> 12) & 0xf0u) | ((eax1 >> 4) & 0xfu);
++    switch (model) {
++    case 0x4Eu: /* Skylake mobile */
++    case 0x5Eu: /* Skylake desktop */
++    case 0x8Eu: /* Kaby/Amber/Whiskey/Comet Lake mobile */
++    case 0x9Eu: /* Kaby/Coffee Lake desktop & Xeon E (incl. NUC9) */
++    case 0xA5u: /* Comet Lake desktop/H */
++    case 0xA6u: /* Comet Lake U */
++        return 24000000u;
++    case 0x55u: /* Xeon Skylake-SP / Cascade Lake / Cooper Lake */
++    case 0x5Fu: /* Atom C3000 (Denverton) */
++        return 25000000u;
++    case 0x5Cu: /* Atom X5/Celeron/Pentium (Goldmont / Apollo Lake) */
++        return 19200000u;
++    default:
++        return 0;
++    }
++}
++
+ #define TSC_FREQ_RETRIES 10
+ 
+ BOOT_CODE static inline uint32_t measure_tsc_khz(void)
+@@ -53,7 +97,10 @@ BOOT_CODE static inline uint32_t measure_tsc_khz(void)
+         uint64_t old_ticks = x86_rdtsc();
+ 
+         /* measure how many tsc cycles pass while PIT wraps around */
+-        pit_wait_wraparound();
++        if (!pit_wait_wraparound()) {
++            printf("TSC: PIT not ticking; pass KernelPC99TSCFrequency (--tsc-hz)\n");
++            fail("PIT calibration failed");
++        }
+ 
+         uint64_t new_ticks = x86_rdtsc();
+ 
+@@ -77,9 +124,21 @@ BOOT_CODE uint32_t tsc_init(void)
+ {
+ 
+ #if CONFIG_PC99_TSC_FREQUENCY > 0
+-    return CONFIG_PC99_TSC_FREQUENCY / 1000000;
++    return (uint32_t)(((uint64_t)CONFIG_PC99_TSC_FREQUENCY + 500000ull) / 1000000ull);
+ #endif
+ 
++    if (x86_cpuid_eax(0x0, 0x0) >= 0x15) {
++        uint32_t denom = x86_cpuid_eax(0x15, 0x0);
++        uint32_t numer = x86_cpuid_ebx(0x15, 0x0);
++        uint32_t crystal = x86_crystal_hz();
++        if (denom != 0 && numer != 0 && crystal != 0) {
++            uint64_t tsc_hz = ((uint64_t)crystal * numer) / denom;
++            if (tsc_hz >= 1000000ull) {
++                return (uint32_t)((tsc_hz + 500000ull) / 1000000ull);
++            }
++        }
++    }
++
+     x86_cpu_identity_t *model_info = x86_cpuid_get_model_info();
+     uint32_t valid_models[] = {
+         NEHALEM_1_MODEL_ID, NEHALEM_2_MODEL_ID, NEHALEM_3_MODEL_ID,
+@@ -125,7 +184,10 @@ BOOT_CODE uint32_t tsc_init(void)
+     pit_init();
+ 
+     /* wait for pit to wraparound */
+-    pit_wait_wraparound();
++    if (!pit_wait_wraparound()) {
++        printf("TSC: PIT not ticking; pass KernelPC99TSCFrequency (--tsc-hz)\n");
++        fail("PIT calibration failed");
++    }
+ 
+     /* count tsc ticks per ms */
+     uint32_t tsc_khz = measure_tsc_khz();
+diff --git a/src/plat/pc99/machine/pit.c b/src/plat/pc99/machine/pit.c
+index 7abec9b..48adc26 100644
+--- a/src/plat/pc99/machine/pit.c
++++ b/src/plat/pc99/machine/pit.c
+@@ -24,20 +24,36 @@ BOOT_CODE void pit_init(void)
+     out8(PIT_CH0, divisor >> 8);   /* Set high byte of divisor */
+ }
+ 
+-BOOT_CODE void pit_wait_wraparound(void)
++#define PIT_MAX_STUCK_READS 100000u
++#define PIT_MAX_TOTAL_READS 20000000u
++
++BOOT_CODE bool_t pit_wait_wraparound(void)
+ {
+     uint16_t count;
+     uint16_t count_old;
++    uint32_t stuck = 0;
++    uint32_t iters = 0;
+ 
+     out8(PIT_MODE, 0x00);
+     count = in8(PIT_CH0);
+-    count |= (in8(PIT_CH0) << 8);
++    count |= ((uint16_t)in8(PIT_CH0) << 8);
+     count_old = count;
+ 
+     while (count <= count_old) {
++        if (++iters > PIT_MAX_TOTAL_READS) {
++            return false;
++        }
+         count_old = count;
+         out8(PIT_MODE, 0x00);
+         count = in8(PIT_CH0);
+-        count |= (in8(PIT_CH0) << 8);
++        count |= ((uint16_t)in8(PIT_CH0) << 8);
++        if (count == count_old) {
++            if (++stuck > PIT_MAX_STUCK_READS) {
++                return false;
++            }
++        } else {
++            stuck = 0;
++        }
+     }
++    return true;
+ }

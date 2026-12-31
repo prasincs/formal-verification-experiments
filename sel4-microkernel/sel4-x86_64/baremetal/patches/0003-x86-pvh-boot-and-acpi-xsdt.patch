@@ -1,0 +1,451 @@
+diff --git a/include/arch/x86/arch/kernel/pvh.h b/include/arch/x86/arch/kernel/pvh.h
+new file mode 100644
+index 0000000..db6ed53
+--- /dev/null
++++ b/include/arch/x86/arch/kernel/pvh.h
+@@ -0,0 +1,42 @@
++/*
++ * PVH boot ABI (Xen arch-x86/hvm/start_info.h), as implemented by QEMU,
++ * Firecracker and Cloud Hypervisor: entered in 32-bit protected mode, paging
++ * off, at XEN_ELFNOTE_PHYS32_ENTRY, with %ebx = physical address of
++ * struct hvm_start_info.
++ *
++ * SPDX-License-Identifier: GPL-2.0-only
++ */
++#pragma once
++
++#include <types.h>
++
++#define PVH_START_MAGIC 0x336ec578u
++#define PVH_MEMMAP_TYPE_RAM 1
++
++typedef struct pvh_start_info {
++    uint32_t magic;
++    uint32_t version;
++    uint32_t flags;
++    uint32_t nr_modules;
++    uint64_t modlist_paddr;
++    uint64_t cmdline_paddr;
++    uint64_t rsdp_paddr;
++    /* version >= 1 */
++    uint64_t memmap_paddr;
++    uint32_t memmap_entries;
++    uint32_t reserved;
++} PACKED pvh_start_info_t;
++
++typedef struct pvh_modlist_entry {
++    uint64_t paddr;
++    uint64_t size;
++    uint64_t cmdline_paddr;
++    uint64_t reserved;
++} PACKED pvh_modlist_entry_t;
++
++typedef struct pvh_memmap_entry {
++    uint64_t addr;
++    uint64_t size;
++    uint32_t type;
++    uint32_t reserved;
++} PACKED pvh_memmap_entry_t;
+diff --git a/include/plat/pc99/plat/machine/acpi.h b/include/plat/pc99/plat/machine/acpi.h
+index f6517ab..b3d3863 100644
+--- a/include/plat/pc99/plat/machine/acpi.h
++++ b/include/plat/pc99/plat/machine/acpi.h
+@@ -51,6 +51,8 @@ typedef struct acpi_rsdt {
+ /* Attempts to initialize acpi by searching for a valid RSDP block. If found a copy is placed in rsdp_data
+  * and true is returned, otherwise the contents of rsdp_data are undefined and false is returned. */
+ bool_t acpi_init(acpi_rsdp_t *rsdp_data);
++/* True if the root table lists a table above 4 GiB (unreachable at boot). */
++bool_t acpi_has_high_tables(acpi_rsdp_t *acpi_rsdp);
+ 
+ /* Validates that a given rsdp block is in fact valid */
+ BOOT_CODE bool_t acpi_validate_rsdp(acpi_rsdp_t *acpi_rsdp);
+diff --git a/src/arch/x86/64/head.S b/src/arch/x86/64/head.S
+index 7853351..e293dec 100644
+--- a/src/arch/x86/64/head.S
++++ b/src/arch/x86/64/head.S
+@@ -271,6 +271,24 @@ BEGIN_FUNC(common_init)
+     ret
+ END_FUNC(common_init)
+ 
++/* PVH entry (XEN_ELFNOTE_PHYS32_ENTRY): 32-bit protected mode, paging off,
++ * %ebx = struct hvm_start_info paddr. Reuse the multiboot path with a magic
++ * that boot_sys() recognises. */
++BEGIN_FUNC(_start_pvh)
++    movl $0x336ec578, %eax /* PVH_START_MAGIC */
++    jmp _start
++END_FUNC(_start_pvh)
++
++.section .note.pvh, "a", @note
++    .align 4
++    .long 4               /* namesz: "Xen\0" */
++    .long 4               /* descsz */
++    .long 18              /* XEN_ELFNOTE_PHYS32_ENTRY */
++    .asciz "Xen"
++    .align 4
++    .long _start_pvh
++.previous
++
+ BEGIN_FUNC(_start)
+     /* Assume we are MultiBooted, e.g. by GRUB.
+      * While not immediately checked, the magic number is checked prior to 
+diff --git a/src/arch/x86/kernel/boot_sys.c b/src/arch/x86/kernel/boot_sys.c
+index 48bf4be..09218ab 100644
+--- a/src/arch/x86/kernel/boot_sys.c
++++ b/src/arch/x86/kernel/boot_sys.c
+@@ -4,6 +4,7 @@
+  * SPDX-License-Identifier: GPL-2.0-only
+  */
+ 
++#include <arch/kernel/pvh.h>
+ #include <arch/bootprof.h>
+ #include <config.h>
+ #include <util.h>
+@@ -450,6 +451,13 @@ static BOOT_CODE bool_t try_boot_sys(void)
+     if (!config_set(CONFIG_IOMMU) || cmdline_opt.disable_iommu) {
+         boot_state.num_drhu = 0;
+     } else {
++        /* A DMAR above 4 GiB would be skipped and the kernel would silently
++         * boot without DMA protection: refuse instead. */
++        if (acpi_has_high_tables(&boot_state.acpi_rsdp)) {
++            printf("ACPI: tables above 4 GiB; cannot rule out a DMAR there, "
++                   "refusing to boot with the IOMMU enabled (use disable_iommu)\n");
++            return false;
++        }
+         /* query available IOMMUs from ACPI */
+         acpi_dmar_scan(
+             &boot_state.acpi_rsdp,
+@@ -685,6 +693,7 @@ static BOOT_CODE bool_t try_boot_sys_mbi2(
+ )
+ {
+     int mod_count                  = 0;
++    bool_t have_acpi2              = false;
+     multiboot2_tag_t const *tag   = (multiboot2_tag_t *)(mbi2 + 1);
+     multiboot2_tag_t const *tag_e = (multiboot2_tag_t *)((word_t)mbi2 + mbi2->total_size);
+ 
+@@ -704,12 +713,16 @@ static BOOT_CODE bool_t try_boot_sys_mbi2(
+             char const *const cmdline = (char const * const)(behind_tag);
+             cmdline_parse(cmdline, &cmdline_opt);
+         } else if (tag->type == MULTIBOOT2_TAG_ACPI_1) {
+-            if (ACPI_V1_SIZE == tag->size - sizeof(*tag)) {
+-                memcpy(&boot_state.acpi_rsdp, (void *)behind_tag, tag->size - sizeof(*tag));
++            if (!have_acpi2 && tag->size >= sizeof(*tag) &&
++                tag->size - sizeof(*tag) >= (word_t)ACPI_V1_SIZE) {
++                memset(&boot_state.acpi_rsdp, 0, sizeof(boot_state.acpi_rsdp));
++                memcpy(&boot_state.acpi_rsdp, (void *)behind_tag, ACPI_V1_SIZE);
+             }
+         } else if (tag->type == MULTIBOOT2_TAG_ACPI_2) {
+-            if (sizeof(boot_state.acpi_rsdp) == tag->size - sizeof(*tag)) {
++            if (tag->size >= sizeof(*tag) &&
++                tag->size - sizeof(*tag) >= sizeof(boot_state.acpi_rsdp)) {
+                 memcpy(&boot_state.acpi_rsdp, (void *)behind_tag, sizeof(boot_state.acpi_rsdp));
++                have_acpi2 = true;
+             }
+         } else if (tag->type == MULTIBOOT2_TAG_MODULE) {
+             multiboot2_module_t const *module = (multiboot2_module_t const *)behind_tag;
+@@ -779,6 +792,96 @@ static BOOT_CODE bool_t try_boot_sys_mbi2(
+     return true;
+ }
+ 
++/* [paddr, paddr + len) is non-empty, does not wrap, and lies inside the low
++ * 4 GiB that the boot page tables identity-map (anything else would fault). */
++static BOOT_CODE bool_t pvh_range_ok(uint64_t paddr, uint64_t len)
++{
++    return paddr != 0 && len != 0 && paddr + len > paddr && paddr + len <= BIT(32);
++}
++
++static BOOT_CODE bool_t try_boot_sys_pvh(pvh_start_info_t const *si)
++{
++    if (si->magic != PVH_START_MAGIC) {
++        printf("PVH: bad start_info magic %x\n", si->magic);
++        return false;
++    }
++    if (si->cmdline_paddr && !pvh_range_ok(si->cmdline_paddr, 1)) {
++        printf("PVH: cmdline not below 4 GiB\n");
++        return false;
++    }
++    cmdline_parse(si->cmdline_paddr ? (const char *)(word_t)si->cmdline_paddr : "", &cmdline_opt);
++    printf("PVH: start_info v%u, %u module(s), rsdp=%llx\n",
++           si->version, si->nr_modules, (unsigned long long)si->rsdp_paddr);
++
++    boot_state.mem_p_regs.count = 0;
++    boot_state.mb_mmap_info.mmap_length = 0;
++    boot_state.vbe_info.vbeMode = -1;
++
++    if (si->version < 1 || si->memmap_entries == 0 ||
++        !pvh_range_ok(si->memmap_paddr, (uint64_t)si->memmap_entries * sizeof(pvh_memmap_entry_t))) {
++        printf("PVH: missing or unaddressable memory map (start_info v%u)\n", si->version);
++        return false;
++    }
++    pvh_memmap_entry_t const *mm = (pvh_memmap_entry_t const *)(word_t)si->memmap_paddr;
++    for (word_t i = 0; i < si->memmap_entries; i++) {
++        uint64_t start = mm[i].addr, end = mm[i].addr + mm[i].size;
++        printf("\tPhysical Memory Region from %llx size %llx type %u\n",
++               (unsigned long long)start, (unsigned long long)mm[i].size, mm[i].type);
++        if (end < start) {
++            printf("PVH: memory map entry %lu wraps\n", i);
++            return false;
++        }
++        if (start == 0) {
++            /* KiB, as multiboot1 mem_lower and copy_boot_code_aps() expect */
++            boot_state.mem_lower = MIN(mm[i].size >> 10, 0xffffffffull);
++        }
++        if (mm[i].type != PVH_MEMMAP_TYPE_RAM) {
++            continue;
++        }
++        /* Clip (not drop) RAM that starts below 1 MiB; whole pages only. */
++        start = ROUND_UP(MAX(start, (uint64_t)HIGHMEM_PADDR), PAGE_BITS);
++        end = ROUND_DOWN(end, PAGE_BITS);
++        if (start < end && !add_mem_p_regs((p_region_t) {
++        start, end
++    })) {
++            return false;
++        }
++    }
++
++    if (si->nr_modules < 1 ||
++        !pvh_range_ok(si->modlist_paddr, (uint64_t)si->nr_modules * sizeof(pvh_modlist_entry_t))) {
++        printf("Expect at least one addressable boot module (containing a userland image)\n");
++        return false;
++    }
++    pvh_modlist_entry_t const *mods = (pvh_modlist_entry_t const *)(word_t)si->modlist_paddr;
++    for (word_t i = 0; i < si->nr_modules; i++) {
++        printf("  module #%lu: start=0x%llx size=0x%llx\n", i,
++               (unsigned long long)mods[i].paddr, (unsigned long long)mods[i].size);
++        if (!pvh_range_ok(mods[i].paddr, mods[i].size)) {
++            printf("PVH: module %lu empty, wrapping or above 4 GiB\n", i);
++            return false;
++        }
++        if (i == 0) {
++            boot_state.boot_module_start = mods[i].paddr;
++        }
++        if (boot_state.mods_end_paddr < mods[i].paddr + mods[i].size) {
++            boot_state.mods_end_paddr = mods[i].paddr + mods[i].size;
++        }
++    }
++
++    if (si->rsdp_paddr) {
++        if (!pvh_range_ok(si->rsdp_paddr, sizeof(boot_state.acpi_rsdp))) {
++            printf("PVH: RSDP not below 4 GiB\n");
++            return false;
++        }
++        /* Copies 36 bytes; an ACPI 1.0 RSDP is 20, and the tail is ignored
++         * (acpi_validate_rsdp only checksums the v2 part when revision > 0). */
++        memcpy(&boot_state.acpi_rsdp, (void *)(word_t)si->rsdp_paddr, sizeof(boot_state.acpi_rsdp));
++        return true;
++    }
++    return acpi_init(&boot_state.acpi_rsdp);
++}
++
+ static inline uint64_t bootprof_us(uint64_t cycles)
+ {
+     return bootprof_tsc_mhz ? cycles / bootprof_tsc_mhz : 0;
+@@ -797,6 +900,8 @@ BOOT_CODE VISIBLE void boot_sys(
+         result = try_boot_sys_mbi1(mbi);
+     } else if (multiboot_magic == MULTIBOOT2_MAGIC) {
+         result = try_boot_sys_mbi2(mbi);
++    } else if (multiboot_magic == PVH_START_MAGIC) {
++        result = try_boot_sys_pvh(mbi);
+     } else {
+         printf("Boot loader is not multiboot 1 or 2 compliant %lx\n", multiboot_magic);
+     }
+diff --git a/src/plat/pc99/linker.lds b/src/plat/pc99/linker.lds
+index 3fcb286..c95da27 100644
+--- a/src/plat/pc99/linker.lds
++++ b/src/plat/pc99/linker.lds
+@@ -31,6 +31,7 @@ PHDRS {
+     phys PT_LOAD FILEHDR PHDRS ;
+     boot PT_LOAD ;
+     virt PT_LOAD ;
++    note PT_NOTE ;
+ }
+ 
+ SECTIONS
+@@ -48,6 +49,9 @@ SECTIONS
+         . = . + 1;
+     } :phys
+ 
++    /* PVH entry note; sits in the gap before .phys.bss. */
++    .note.pvh : { *(.note.pvh) } :phys :note
++
+     .phys.bss ADDR(.phys) + SIZEOF(.phys) + 4K (NOLOAD) :
+     {
+         . = ALIGN(16);
+diff --git a/src/plat/pc99/machine/acpi.c b/src/plat/pc99/machine/acpi.c
+index 044a8fa..0e0bb7e 100644
+--- a/src/plat/pc99/machine/acpi.c
++++ b/src/plat/pc99/machine/acpi.c
+@@ -235,6 +235,65 @@ BOOT_CODE static void *acpi_table_init(void *entry, enum acpi_type table_type)
+     return acpi_table;
+ }
+ 
++/* Root table: the XSDT when the RSDP is ACPI 2.0+ and the XSDT is reachable
++ * (the spec says 64-bit OSes should use it, and microVM VMMs such as QEMU
++ * microvm, Firecracker and Cloud Hypervisor provide only an XSDT), else the
++ * RSDT. Boot code only maps the low 4 GiB; tables above it are skipped with
++ * a warning, and acpi_has_high_tables() lets callers fail closed. */
++BOOT_CODE static acpi_rsdt_t *acpi_root(acpi_rsdp_t *rsdp, word_t *entry_bytes)
++{
++    acpi_rsdt_t *root;
++    if (rsdp->revision >= 2 && rsdp->xsdt_address && rsdp->xsdt_address < BIT(32)) {
++        *entry_bytes = sizeof(uint64_t);
++        root = acpi_table_init((void *)(word_t)rsdp->xsdt_address, ACPI_RSDT);
++    } else if (rsdp->rsdt_address) {
++        *entry_bytes = sizeof(uint32_t);
++        root = acpi_table_init((void *)(word_t)rsdp->rsdt_address, ACPI_RSDT);
++    } else {
++        printf("ACPI: no usable RSDT or XSDT\n");
++        return NULL;
++    }
++    if (root->header.length < sizeof(acpi_header_t)) {
++        printf("ACPI: root table length %u invalid\n", root->header.length);
++        return NULL;
++    }
++    return root;
++}
++
++BOOT_CODE static word_t acpi_root_count(acpi_rsdt_t *root, word_t entry_bytes)
++{
++    return (root->header.length - sizeof(acpi_header_t)) / entry_bytes;
++}
++
++/* Entry i as a pointer, or NULL if above 4 GiB. XSDT entries are unaligned. */
++BOOT_CODE static void *acpi_root_entry(acpi_rsdt_t *root, word_t entry_bytes, word_t i)
++{
++    uint64_t paddr = 0;
++    memcpy(&paddr, (char *)root->entry + i * entry_bytes, entry_bytes);
++    if (paddr >= BIT(32)) {
++        printf("ACPI: table at 0x%llx is above 4 GiB, skipped\n", (unsigned long long)paddr);
++        return NULL;
++    }
++    return (void *)(word_t)paddr;
++}
++
++BOOT_CODE bool_t acpi_has_high_tables(acpi_rsdp_t *acpi_rsdp)
++{
++    word_t entry_bytes;
++    acpi_rsdt_t *root = acpi_root(acpi_rsdp, &entry_bytes);
++    if (!root) {
++        return false;
++    }
++    for (word_t i = 0; i < acpi_root_count(root, entry_bytes); i++) {
++        uint64_t paddr = 0;
++        memcpy(&paddr, (char *)root->entry + i * entry_bytes, entry_bytes);
++        if (paddr >= BIT(32)) {
++            return true;
++        }
++    }
++    return false;
++}
++
+ BOOT_CODE bool_t acpi_init(acpi_rsdp_t *rsdp_data)
+ {
+     acpi_rsdp_t *acpi_rsdp = acpi_get_rsdp();
+@@ -256,8 +315,8 @@ BOOT_CODE bool_t acpi_init(acpi_rsdp_t *rsdp_data)
+ 
+ BOOT_CODE bool_t acpi_validate_rsdp(acpi_rsdp_t *acpi_rsdp)
+ {
+-    acpi_rsdt_t *acpi_rsdt;
+     acpi_rsdt_t *acpi_rsdt_mapped;
++    word_t entry_bytes;
+ 
+     if (acpi_calc_checksum((char *)acpi_rsdp, ACPI_V1_SIZE) != 0) {
+         printf("BIOS: ACPIv1 information corrupt\n");
+@@ -269,13 +328,13 @@ BOOT_CODE bool_t acpi_validate_rsdp(acpi_rsdp_t *acpi_rsdp)
+         return false;
+     }
+ 
+-    /* verify the rsdt, even though we do not actually make use of the mapping right now */
+-    acpi_rsdt = (acpi_rsdt_t *)(word_t)acpi_rsdp->rsdt_address;
+-    printf("ACPI: RSDT paddr=%p\n", acpi_rsdt);
+-    acpi_rsdt_mapped = (acpi_rsdt_t *)acpi_table_init(acpi_rsdt, ACPI_RSDT);
+-    printf("ACPI: RSDT vaddr=%p\n", acpi_rsdt_mapped);
++    /* verify the root table, even though we do not actually make use of the mapping right now */
++    acpi_rsdt_mapped = acpi_root(acpi_rsdp, &entry_bytes);
++    if (!acpi_rsdt_mapped) {
++        return false;
++    }
++    printf("ACPI: %s vaddr=%p\n", entry_bytes == sizeof(uint32_t) ? "RSDT" : "XSDT", acpi_rsdt_mapped);
+ 
+-    assert(acpi_rsdt_mapped->header.length > 0);
+     if (acpi_calc_checksum((char *)acpi_rsdt_mapped, acpi_rsdt_mapped->header.length) != 0) {
+         printf("ACPI: RSDT checksum failure\n");
+         return false;
+@@ -310,17 +369,22 @@ BOOT_CODE uint32_t acpi_madt_scan(
+ 
+     acpi_rsdt_t *acpi_rsdt_mapped;
+     acpi_madt_t *acpi_madt_mapped;
++    word_t entry_bytes;
+ 
+-    acpi_rsdt_mapped = (acpi_rsdt_t *)acpi_table_init((acpi_rsdt_t *)(word_t)acpi_rsdp->rsdt_address, ACPI_RSDT);
++    acpi_rsdt_mapped = acpi_root(acpi_rsdp, &entry_bytes);
++    if (!acpi_rsdt_mapped) {
++        return 0;
++    }
+ 
+     num_cpu = 0;
+     *num_ioapic = 0;
+ 
+-    assert(acpi_rsdt_mapped->header.length >= sizeof(acpi_header_t));
+-    /* Divide by uint32_t explicitly as this is the size as mandated by the ACPI standard */
+-    entries = (acpi_rsdt_mapped->header.length - sizeof(acpi_header_t)) / sizeof(uint32_t);
++    entries = acpi_root_count(acpi_rsdt_mapped, entry_bytes);
+     for (count = 0; count < entries; count++) {
+-        acpi_madt = (acpi_madt_t *)(word_t)acpi_rsdt_mapped->entry[count];
++        acpi_madt = acpi_root_entry(acpi_rsdt_mapped, entry_bytes, count);
++        if (!acpi_madt) {
++            continue;
++        }
+         acpi_madt_mapped = (acpi_madt_t *)acpi_table_init(acpi_madt, ACPI_RSDT);
+ 
+         if (strncmp(acpi_str_apic, acpi_madt_mapped->header.signature, 4) == 0) {
+@@ -434,13 +498,18 @@ BOOT_CODE bool_t acpi_fadt_scan(
+ 
+     acpi_rsdt_t *acpi_rsdt_mapped;
+     acpi_fadt_t *acpi_fadt_mapped;
+-    acpi_rsdt_mapped = (acpi_rsdt_t *)acpi_table_init((acpi_rsdt_t *)(word_t)acpi_rsdp->rsdt_address, ACPI_RSDT);
++    word_t entry_bytes;
++    acpi_rsdt_mapped = acpi_root(acpi_rsdp, &entry_bytes);
++    if (!acpi_rsdt_mapped) {
++        return false;
++    }
+ 
+-    assert(acpi_rsdt_mapped->header.length >= sizeof(acpi_header_t));
+-    /* Divide by uint32_t explicitly as this is the size as mandated by the ACPI standard */
+-    entries = (acpi_rsdt_mapped->header.length - sizeof(acpi_header_t)) / sizeof(uint32_t);
++    entries = acpi_root_count(acpi_rsdt_mapped, entry_bytes);
+     for (count = 0; count < entries; count++) {
+-        acpi_fadt = (acpi_fadt_t *)(word_t)acpi_rsdt_mapped->entry[count];
++        acpi_fadt = acpi_root_entry(acpi_rsdt_mapped, entry_bytes, count);
++        if (!acpi_fadt) {
++            continue;
++        }
+         acpi_fadt_mapped = (acpi_fadt_t *)acpi_table_init(acpi_fadt, ACPI_RSDT);
+ 
+         if (strncmp(acpi_str_fadt, acpi_fadt_mapped->header.signature, 4) == 0) {
+@@ -481,16 +550,22 @@ BOOT_CODE void acpi_dmar_scan(
+ 
+     acpi_rsdt_t *acpi_rsdt_mapped;
+     acpi_dmar_t *acpi_dmar_mapped;
++    word_t entry_bytes;
+ 
+-    acpi_rsdt_mapped = (acpi_rsdt_t *)acpi_table_init((acpi_rsdt_t *)(word_t)acpi_rsdp->rsdt_address, ACPI_RSDT);
++    acpi_rsdt_mapped = acpi_root(acpi_rsdp, &entry_bytes);
++    if (!acpi_rsdt_mapped) {
++        return;
++    }
+ 
+     *num_drhu = 0;
+     rmrr_count = 0;
+ 
+-    assert(acpi_rsdt_mapped->header.length >= sizeof(acpi_header_t));
+-    entries = (acpi_rsdt_mapped->header.length - sizeof(acpi_header_t)) / sizeof(uint32_t);
++    entries = acpi_root_count(acpi_rsdt_mapped, entry_bytes);
+     for (count = 0; count < entries; count++) {
+-        acpi_dmar = (acpi_dmar_t *)(word_t)acpi_rsdt_mapped->entry[count];
++        acpi_dmar = acpi_root_entry(acpi_rsdt_mapped, entry_bytes, count);
++        if (!acpi_dmar) {
++            continue;
++        }
+         acpi_dmar_mapped = (acpi_dmar_t *)acpi_table_init(acpi_dmar, ACPI_RSDT);
+ 
+         if (strncmp(acpi_str_dmar, acpi_dmar_mapped->header.signature, 4) == 0) {

@@ -1,0 +1,157 @@
+diff --git a/src/arch/x86/kernel/boot_sys.c b/src/arch/x86/kernel/boot_sys.c
+index cf8840a..48bf4be 100644
+--- a/src/arch/x86/kernel/boot_sys.c
++++ b/src/arch/x86/kernel/boot_sys.c
+@@ -61,14 +61,14 @@ cmdline_opt_t cmdline_opt;
+ 
+ BOOT_CODE static paddr_t find_load_paddr(paddr_t min_paddr, word_t image_size)
+ {
+-    int i;
+-
+-    for (i = 0; i < boot_state.mem_p_regs.count; i++) {
++    for (word_t i = 0; i < boot_state.mem_p_regs.count; i++) {
+         paddr_t start = MAX(min_paddr, boot_state.mem_p_regs.list[i].start);
+-        paddr_t end = boot_state.mem_p_regs.list[i].end;
+-        word_t region_size = end - start;
++        /* load_boot_module() runs while boot_pml4 (< 4 GiB) is active. */
++        paddr_t end = MIN(boot_state.mem_p_regs.list[i].end, (paddr_t)BIT(32));
+ 
+-        if (region_size >= image_size) {
++        /* min_paddr may lie beyond this region: end - start would underflow
++         * and "fit" anything, returning an address that is not RAM. */
++        if (start < end && end - start >= image_size) {
+             return start;
+         }
+     }
+@@ -76,6 +76,30 @@ BOOT_CODE static paddr_t find_load_paddr(paddr_t min_paddr, word_t image_size)
+     return 0;
+ }
+ 
++BOOT_CODE static bool_t p_region_is_ram(paddr_t start, paddr_t end)
++{
++    if (start >= end || end > (paddr_t)BIT(32)) {
++        return false;
++    }
++    paddr_t cur = start;
++    bool_t progressed;
++    do {
++        progressed = false;
++        for (word_t i = 0; i < boot_state.mem_p_regs.count; i++) {
++            paddr_t rs = boot_state.mem_p_regs.list[i].start;
++            paddr_t re = boot_state.mem_p_regs.list[i].end;
++            if (rs <= cur && re > cur) {
++                cur = re;
++                if (cur >= end) {
++                    return true;
++                }
++                progressed = true;
++            }
++        }
++    } while (progressed);
++    return false;
++}
++
+ BOOT_CODE static paddr_t load_boot_module(word_t boot_module_start, paddr_t load_paddr)
+ {
+     v_region_t v_reg;
+@@ -118,7 +142,10 @@ BOOT_CODE static paddr_t load_boot_module(word_t boot_module_start, paddr_t load
+     }
+ 
+     load_paddr = find_load_paddr(load_paddr, v_reg.end - v_reg.start);
+-    assert(load_paddr);
++    if (!load_paddr) {
++        printf("No RAM region can hold the userland image\n");
++        return 0;
++    }
+ 
+     /* fill ui_info struct */
+     boot_state.ui_info.pv_offset = load_paddr - v_reg.start;
+@@ -453,32 +480,76 @@ static BOOT_CODE bool_t try_boot_sys(void)
+     }
+ 
+     mods_end_paddr = ROUND_UP(mods_end_paddr, PAGE_BITS);
+-    assert(mods_end_paddr > boot_state.ki_p_reg.end);
++    paddr_t dst = boot_state.ki_p_reg.end;
++    load_paddr = MAX(mods_end_paddr, dst);
++    /* The user image ends up right after the kernel image. Upstream always
++     * ELF-loads into scratch space just above the modules and copies down,
++     * which assumes RAM continues past them. That breaks when the loader puts
++     * modules at the top of RAM (PVH: QEMU, Firecracker) and is unnecessary
++     * when they are below the kernel (GRUB on UEFI). Load in place whenever
++     * [dst, dst + size) does not overlap the modules and lies in usable RAM;
++     * else load into scratch RAM at or above MAX(mods_end_paddr, dst) (skipping
++     * any firmware holes) and copy to dst. */
++    {
++        Elf_Header_t const *elf = (Elf_Header_t const *)boot_state.boot_module_start;
++        if (elf_checkFile((Elf_Header_t *)elf)) {
++            v_region_t v = elf_getMemoryBounds((Elf_Header_t *)elf);
++            vptr_t v_end = ROUND_UP(v.end, PAGE_BITS);
++            if (v.end > 0 && v_end > v.start) {
++                word_t size = v_end - v.start;
++                if (dst < (paddr_t)BIT(32) &&
++                    size <= (paddr_t)BIT(32) - dst &&
++                    (dst + size <= ROUND_DOWN(boot_state.boot_module_start, PAGE_BITS) ||
++                     dst >= mods_end_paddr) &&
++                    p_region_is_ram(dst, dst + size)) {
++                    load_paddr = dst; /* in-place: no scratch copy needed */
++                }
++            }
++        }
++    }
+ 
+     printf("ELF-loading userland images from boot modules:\n");
+-    load_paddr = mods_end_paddr;
++    if (!load_boot_module(boot_state.boot_module_start, load_paddr)) {
++        return false;
++    }
+ 
+-    load_paddr = load_boot_module(boot_state.boot_module_start, load_paddr);
+-    if (!load_paddr) {
++    paddr_t src = boot_state.ui_info.p_reg.start;
++    word_t ui_size = boot_state.ui_info.p_reg.end - src;
++    if (dst >= (paddr_t)BIT(32) ||
++        ui_size > (paddr_t)BIT(32) - dst ||
++        !p_region_is_ram(dst, dst + ui_size)) {
++        printf("Userland destination 0x%lx..0x%lx is not usable RAM\n",
++               dst, dst + ui_size);
+         return false;
+     }
+ 
+     /* calculate final location of userland images */
+-    ui_p_regs.start = boot_state.ki_p_reg.end;
+-    ui_p_regs.end = ui_p_regs.start + load_paddr - mods_end_paddr;
++    ui_p_regs.start = dst;
++    ui_p_regs.end = dst + ui_size;
+ 
+     printf(
+         "Moving loaded userland images to final location: from=0x%lx to=0x%lx size=0x%lx\n",
+-        mods_end_paddr,
++        src,
+         ui_p_regs.start,
+-        ui_p_regs.end - ui_p_regs.start
++        ui_size
+     );
+-    memcpy((void *)ui_p_regs.start, (void *)mods_end_paddr, ui_p_regs.end - ui_p_regs.start);
++    if (ui_p_regs.start != src) {
++        if (ui_p_regs.end <= src) {
++            memcpy((void *)ui_p_regs.start, (void *)src, ui_size);
++        } else {
++            /* Overlapping downward move (dst < src < dst + ui_size): copy
++             * forward directly to avoid C99 memcpy overlap assumptions. */
++            uint8_t *d = (uint8_t *)ui_p_regs.start;
++            const uint8_t *s = (const uint8_t *)src;
++            for (word_t i = 0; i < ui_size; i++) {
++                d[i] = s[i];
++            }
++        }
++    }
+ 
+     /* adjust p_reg and pv_offset to final load address */
+-    boot_state.ui_info.p_reg.start -= mods_end_paddr - ui_p_regs.start;
+-    boot_state.ui_info.p_reg.end   -= mods_end_paddr - ui_p_regs.start;
+-    boot_state.ui_info.pv_offset   -= mods_end_paddr - ui_p_regs.start;
++    boot_state.ui_info.p_reg = ui_p_regs;
++    boot_state.ui_info.pv_offset -= (sword_t)(src - ui_p_regs.start);
+ 
+     /* ==== following code corresponds to abstract specification after "select" ==== */
+ 

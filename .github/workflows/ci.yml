@@ -302,3 +302,31 @@ jobs:
       - name: Check formatting (verus)
         working-directory: verus
         run: cargo fmt --check
+
+  # Host unit tests for sel4-x86_64 bootprof helpers and bare-metal tools
+  sel4-x86_64-tests:
+    name: sel4-x86_64 Tools & Bootprof Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust nightly
+        uses: dtolnay/rust-toolchain@master
+        with:
+          # Pinned nightly - keep in sync with sel4-microkernel/rust-toolchain.toml
+          toolchain: nightly-2026-07-02
+
+      - name: Run Rust bootprof host tests
+        working-directory: sel4-microkernel/sel4-x86_64
+        run: |
+          rustc --edition 2021 --test src/bootprof.rs -o "${RUNNER_TEMP}/bootprof-test"
+          "${RUNNER_TEMP}/bootprof-test"
+
+      - name: Run bare-metal Python tool unit tests
+        working-directory: sel4-microkernel/sel4-x86_64
+        run: |
+          python3 -I baremetal/tools/test_nuc_probe.py
+          python3 -I baremetal/tools/test_decode_screen.py
+          python3 -I baremetal/tools/test_kvm_bench.py
+          python3 -I baremetal/tools/test_pvh_only.py
+          python3 -I baremetal/tools/test_fix_elf32_vaddr.py
